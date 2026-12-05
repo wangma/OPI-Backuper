@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opi-backuper"
+version = "0.1.0"
+description = "一键打包系统内的项目与文档，生成精简备份压缩包（OPI-Backuper）"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "wangma" }]
+keywords = ["backup", "archive", "orangepi", "projects", "documents"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Environment :: X11 Applications",
+]
+
+[project.urls]
+Homepage = "https://github.com/wangma/OPI-Backuper"
+Repository = "https://github.com/wangma/OPI-Backuper.git"
+
+[project.scripts]
+opi-backuper = "opibackuper.cli:main"
+
+[tool.setuptools]
+packages = ["opibackuper"]

@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""OPI-Backuper 启动脚本（无需安装即可运行）。
+
+用法:
+    ./opi-backuper gui
+    ./opi-backuper scan
+    ./opi-backuper pack
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from opibackuper.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())
