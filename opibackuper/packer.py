@@ -170,6 +170,12 @@ class Packer:
         valid_entries = [e for e in entries if e.rel in hash_rels]
         meta = self._build_meta(valid_entries, hashes)
         meta.archive_name = archive_name
+        content_lines = sorted(f"{h.rel}|{h.size}|{h.sha256}" for h in hashes)
+        content_digest = hashlib.sha256()
+        for line in content_lines:
+            content_digest.update(line.encode("utf-8"))
+            content_digest.update(b"\n")
+        meta.content_sha256 = content_digest.hexdigest()
         manifest_text = json.dumps(meta.to_dict(), ensure_ascii=False, indent=2)
 
         errors: List[str] = []
@@ -188,21 +194,7 @@ class Packer:
                     tmp_path.replace(incomplete)
             except OSError:
                 incomplete = tmp_path
-            failure = {
-                "created_at": datetime.now().isoformat(timespec="seconds"),
-                "status": "incomplete",
-                "package_type": PackageType.INCOMPLETE.value,
-                "reason": str(exc),
-                "partial_path": str(incomplete),
-                "manifest": meta.to_dict(),
-            }
-            try:
-                (out_dir / (archive_name + ".incomplete.json")).write_text(
-                    json.dumps(failure, ensure_ascii=False, indent=2), encoding="utf-8"
-                )
-            except OSError:
-                pass
-            self.progress(f"[打包] 失败，已保留不完整内容: {incomplete}")
+            self.progress(f"[打包] 失败，已保留不完整内容: {incomplete}；原因: {exc}")
             return BackupReport(
                 archive_path=incomplete,
                 package_type=PackageType.INCOMPLETE,
@@ -216,17 +208,8 @@ class Packer:
                 errors=errors,
             )
 
-        archive_digest = sha256_of_file(archive_path)
-        sha_sidecar = out_dir / (archive_name + ".sha256")
-        sha_sidecar.write_text(
-            json.dumps({"archive": archive_name, "sha256": archive_digest}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        manifest_sidecar = out_dir / (archive_name + ".manifest.json")
-        manifest_sidecar.write_text(manifest_text, encoding="utf-8")
-
         self.percent(100.0)
-        self.progress(f"[打包] 完成: {archive_path.name}，整包 SHA-256={archive_digest}")
+        self.progress(f"[打包] 完成: {archive_path.name}，内容 SHA-256={meta.content_sha256}")
         return BackupReport(
             archive_path=archive_path,
             package_type=self.package_type,
@@ -234,7 +217,7 @@ class Packer:
             file_count=len(valid_entries),
             total_bytes=meta.total_bytes,
             archive_bytes=archive_path.stat().st_size,
-            archive_sha256=archive_digest,
+            archive_sha256=meta.content_sha256,
             duration_s=time.time() - started,
             snapshots=list(self.monitor.snapshots),
             errors=errors,

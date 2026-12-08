@@ -209,7 +209,7 @@ def cmd_pack(args: argparse.Namespace) -> int:
         audit.log(report.to_dict())
         print(
             f"输出: {report.archive_path} | 包类型: {report.package_type.value} | "
-            f"大小: {format_bytes(report.archive_bytes)} | SHA-256: {report.archive_sha256 or '无'}"
+            f"大小: {format_bytes(report.archive_bytes)} | 内容 SHA-256: {report.archive_sha256 or '无'}"
         )
         if report.package_type == PackageType.INCOMPLETE:
             print("未完成包仅供人工查看和提取，不可用于正式恢复。")

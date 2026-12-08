@@ -71,6 +71,7 @@ class Scheme:
     extra_includes: List[str] = field(default_factory=list)
     archive_prefix: str = "opi-backup"
     write_restore_notes: bool = True
+    exclude_home_dotfiles: bool = True
     is_default: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
@@ -86,6 +87,7 @@ class Scheme:
             "extra_includes": list(self.extra_includes),
             "archive_prefix": self.archive_prefix,
             "write_restore_notes": self.write_restore_notes,
+            "exclude_home_dotfiles": self.exclude_home_dotfiles,
             "is_default": self.is_default,
         }
 
@@ -103,6 +105,7 @@ class Scheme:
             extra_includes=[str(x) for x in data.get("extra_includes", [])],
             archive_prefix=str(data.get("archive_prefix", "opi-backup")),
             write_restore_notes=bool(data.get("write_restore_notes", True)),
+            exclude_home_dotfiles=bool(data.get("exclude_home_dotfiles", True)),
             is_default=bool(data.get("is_default", False)),
         )
 
@@ -190,6 +193,7 @@ class PackageMeta:
     installer_index: List[Dict[str, Any]] = field(default_factory=list)
     exclude_rules: Dict[str, Any] = field(default_factory=dict)
     restore_notes: str = ""
+    content_sha256: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -213,6 +217,7 @@ class PackageMeta:
             "installer_index": list(self.installer_index),
             "exclude_rules": dict(self.exclude_rules),
             "restore_notes": self.restore_notes,
+            "content_sha256": self.content_sha256,
         }
 
     @classmethod
@@ -252,6 +257,7 @@ class PackageMeta:
             installer_index=[dict(d) for d in data.get("installer_index", []) if isinstance(d, dict)],
             exclude_rules=dict(data.get("exclude_rules", {})),
             restore_notes=str(data.get("restore_notes", "")),
+            content_sha256=str(data.get("content_sha256", "")),
         )
 
 

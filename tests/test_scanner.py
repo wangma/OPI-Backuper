@@ -61,5 +61,28 @@ class TestScanner(unittest.TestCase):
             self.assertIn("project/keep.log", rels)
 
 
+    def test_home_dotfiles_excluded_but_project_dotfiles_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".bashrc").write_text("export X=1", encoding="utf-8")
+            (home / ".ssh").mkdir()
+            (home / ".ssh" / "id_ed25519").write_text("secret", encoding="utf-8")
+            (home / "project").mkdir()
+            (home / "project" / ".gitignore").write_text("*.pyc", encoding="utf-8")
+
+            cfg = Config()
+            scheme = Scheme(
+                name="dotfile-test",
+                source_dirs=[SourceDir("~", DirType.PROJECT_SOURCE)],
+                exclude_home_dotfiles=True,
+            )
+            with mock.patch("opibackuper.scanner.Path.home", return_value=home):
+                result = Scanner(cfg, scheme).scan()
+            rels = {e.rel for e in result.entries}
+            self.assertNotIn(".bashrc", rels)
+            self.assertNotIn(".ssh/id_ed25519", rels)
+            self.assertIn("project/.gitignore", rels)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,6 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .config import Config
 from .models import PackageMeta, PackageType, RestoreAction, RestoreReport
-from .packer import sha256_of_file
 
 ProgressCb = Optional[Callable[[str], None]]
 
@@ -82,26 +81,22 @@ class Restorer:
         self.meta = meta
         return meta
 
-    def verify_archive(self) -> Tuple[bool, str]:
-        sidecar = self.package.with_name(self.package.name + ".sha256")
-        if not sidecar.exists():
-            return False, "缺少整包 SHA-256 校验文件"
-        try:
-            data = json.loads(sidecar.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            return False, f"校验文件读取失败: {exc}"
-        expected = str(data.get("sha256", ""))
+    def verify_manifest(self) -> Tuple[bool, str]:
+        meta = self.meta or self.read_manifest()
+        lines = sorted(f"{h.rel}|{h.size}|{h.sha256}" for h in meta.file_hashes)
+        digest = hashlib.sha256()
+        for line in lines:
+            digest.update(line.encode("utf-8"))
+            digest.update(b"\n")
+        actual = digest.hexdigest()
+        expected = meta.content_sha256
         if not expected:
-            return False, "校验文件无 sha256 字段"
-        try:
-            actual = sha256_of_file(self.package)
-        except OSError as exc:
-            return False, f"校验计算失败: {exc}"
+            return False, "清单缺少 content_sha256"
         return actual.lower() == expected.lower(), f"expected={expected} actual={actual}"
 
     def precheck(self) -> Dict[str, object]:
         meta = self.read_manifest()
-        ok_hash, hash_detail = self.verify_archive()
+        ok_hash, hash_detail = self.verify_manifest()
         errors: List[str] = []
         if not ok_hash:
             errors.append(f"整包校验失败: {hash_detail}")

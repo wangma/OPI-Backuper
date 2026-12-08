@@ -39,6 +39,7 @@ class Scanner:
         self.progress = progress or (lambda _m: None)
         self.home = Path.home().resolve()
         self.follow_symlinks = bool(config.follow_symlinks)
+        self.exclude_home_dotfiles = bool(scheme.exclude_home_dotfiles)
         self.exclude_dirs = {str(x).lower() for x in scheme.exclude_dirs}
         self.exclude_files = [str(x).lower() for x in scheme.exclude_files]
         self.exclude_exts = [str(x).lower() for x in scheme.exclude_exts]
@@ -105,6 +106,8 @@ class Scanner:
     def _excluded_dir(self, name: str, rel: str) -> bool:
         low = name.lower()
         rel_low = rel.lower()
+        if self.exclude_home_dotfiles and "/" not in rel and name.startswith("."):
+            return True
         if low in self.exclude_dirs:
             return True
         return self._match_globs(rel_low, low, self.extra_excludes)
@@ -112,6 +115,8 @@ class Scanner:
     def _excluded_file(self, name: str, rel: str) -> bool:
         low = name.lower()
         rel_low = rel.lower()
+        if self.exclude_home_dotfiles and "/" not in rel and name.startswith("."):
+            return True
         for pattern in self.exclude_files:
             if fnmatch.fnmatch(low, pattern):
                 return True
