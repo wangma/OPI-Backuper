@@ -1,4 +1,4 @@
-"""V1.2 图形界面：10 个页面，后台线程执行扫描/打包/恢复。"""
+"""V1.2 图形界面：9 个页面，后台线程执行扫描/打包/恢复。"""
 
 from __future__ import annotations
 
@@ -159,9 +159,11 @@ class BackuperApp(tk.Tk):
         self.lst_schemes.bind("<<ListboxSelect>>", lambda _e: self._load_scheme_into_ui())
         right = ttk.Frame(lf)
         right.pack(side="left", fill="both", expand=True, padx=6, pady=6)
-        ttk.Label(right, text="方案预设源目录（每行：路径|类型；实际备份以“备份执行”页为准）").pack(anchor="w")
-        self.txt_source_dirs = tk.Text(right, height=8, wrap="none")
-        self.txt_source_dirs.pack(fill="both", expand=True, pady=4)
+        ttk.Label(
+            right,
+            text="方案只管理排除规则和归档选项；备份源目录与目录类型请在“备份执行”页选择。",
+            foreground="#666",
+        ).pack(anchor="w", pady=(0, 6))
         row = ttk.Frame(right)
         row.pack(fill="x")
         self.var_include_version = tk.BooleanVar(value=True)
@@ -219,16 +221,33 @@ class BackuperApp(tk.Tk):
     def _build_run(self, parent) -> None:
         pad = {"padx": 8, "pady": 6}
         self.var_backup_root = tk.StringVar()
+        self.var_run_source = tk.StringVar()
+        self.var_run_source_kind = tk.StringVar(value=DirType.PROJECT_SOURCE.value)
 
         setup = ttk.LabelFrame(parent, text="本次备份设置")
         setup.pack(fill="x", **pad)
-        ttk.Label(setup, text="备份源目录（每行：路径|类型；可用任意绝对路径）").pack(anchor="w", padx=6, pady=(6, 0))
-        self.txt_run_sources = tk.Text(setup, height=5, wrap="none")
-        self.txt_run_sources.pack(fill="x", padx=6, pady=4)
+        src_row = ttk.Frame(setup)
+        src_row.pack(fill="x", padx=6, pady=(6, 4))
+        ttk.Label(src_row, text="备份源目录:").pack(side="left")
+        ttk.Entry(src_row, textvariable=self.var_run_source).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(src_row, text="重新选择…", command=self._pick_run_source).pack(side="left")
+
         src_bar = ttk.Frame(setup)
         src_bar.pack(fill="x", padx=6, pady=(0, 6))
-        ttk.Button(src_bar, text="添加目录…", command=self._add_run_source).pack(side="left")
-        ttk.Button(src_bar, text="从当前方案载入", command=self._sync_run_sources_from_scheme).pack(side="left", padx=6)
+        ttk.Label(src_bar, text="目录类型:").pack(side="left")
+        ttk.Combobox(
+            src_bar,
+            textvariable=self.var_run_source_kind,
+            values=[kind.value for kind in DirType],
+            state="readonly",
+            width=18,
+        ).pack(side="left", padx=4)
+        ttk.Button(src_bar, text="加载上次", command=self._load_last_run_source).pack(side="left", padx=6)
+        ttk.Label(
+            setup,
+            text="每次只备份 1 个源目录；启动后自动加载上次选择，也可重新选择或点击“加载上次”。",
+            foreground="#666",
+        ).pack(fill="x", padx=6, pady=(0, 4))
 
         out_row = ttk.Frame(setup)
         out_row.pack(fill="x", padx=6, pady=6)
@@ -345,15 +364,19 @@ class BackuperApp(tk.Tk):
         session = cfg.session
         if session.get("active_scheme") and any(s.name == session["active_scheme"] for s in cfg.schemes):
             cfg.active_scheme = session["active_scheme"]
+        last_source = self._last_run_source()
         if session.get("source_dirs"):
             scheme = cfg.get_active_scheme()
-            scheme.source_dirs = [SourceDir.from_dict(d) for d in session["source_dirs"] if isinstance(d, dict)]
+            scheme.source_dirs = [last_source] if last_source else []
         if session.get("backup_root"):
             cfg.backup_root = str(session["backup_root"])
         if session.get("import_root"):
             cfg.import_root = str(session["import_root"])
         if session.get("archive_format") in ("zip", "tar.gz"):
             cfg.archive_format = str(session["archive_format"])
+        if last_source:
+            self.var_run_source.set(last_source.path)
+            self.var_run_source_kind.set(last_source.kind.value)
         self.var_backup_root.set(cfg.backup_root)
         self.var_import_root.set(cfg.import_root)
         self.var_remind_enabled.set(cfg.reminder.enabled)
@@ -379,51 +402,45 @@ class BackuperApp(tk.Tk):
         self._refresh_packages()
         self._refresh_logs()
 
-    def _sync_run_sources_from_scheme(self) -> None:
-        scheme = self._selected_scheme()
-        lines = [f"{d.path}|{d.kind.value}" for d in scheme.source_dirs]
-        self.txt_run_sources.delete("1.0", "end")
-        self.txt_run_sources.insert("1.0", _join_lines(lines))
+    def _last_run_source(self) -> Optional[SourceDir]:
+        items = self.cfg.session.get("source_dirs") or []
+        for item in items:
+            if isinstance(item, dict):
+                return SourceDir.from_dict(item)
+        scheme = self.cfg.get_active_scheme()
+        return scheme.source_dirs[0] if scheme.source_dirs else None
+
+    def _load_last_run_source(self) -> None:
+        last = self._last_run_source()
+        if not last:
+            messagebox.showinfo("加载上次", "尚无上次选择的备份源目录，请先重新选择。")
+            return
+        self.var_run_source.set(last.path)
+        self.var_run_source_kind.set(last.kind.value)
 
     def _parsed_run_sources(self) -> List[SourceDir]:
-        sources = []
-        for line in _split_lines(self.txt_run_sources.get("1.0", "end")):
-            if "|" in line:
-                path, kind = line.split("|", 1)
-            else:
-                path, kind = line, DirType.PROJECT_SOURCE.value
-            try:
-                dtype = DirType(kind.strip().lower())
-            except ValueError:
-                dtype = DirType.PROJECT_SOURCE
-            sources.append({"path": path.strip(), "kind": dtype.value})
-        return [SourceDir.from_dict(item) for item in sources]
+        path = self.var_run_source.get().strip()
+        if not path:
+            return []
+        kind = self.var_run_source_kind.get().strip().lower()
+        try:
+            dtype = DirType(kind)
+        except ValueError:
+            dtype = DirType.PROJECT_SOURCE
+        return [SourceDir(path=path, kind=dtype)]
 
-    def _add_run_source(self) -> None:
-        directory = filedialog.askdirectory(title="添加备份源目录")
-        if not directory:
-            return
-        current = _split_lines(self.txt_run_sources.get("1.0", "end"))
-        if any(line.split("|", 1)[0] == directory for line in current):
-            return
-        if current:
-            self.txt_run_sources.insert("end", "\n" + directory + "|project_source")
-        else:
-            self.txt_run_sources.insert("1.0", directory + "|project_source")
+    def _pick_run_source(self) -> None:
+        directory = filedialog.askdirectory(title="选择备份源目录")
+        if directory:
+            self.var_run_source.set(directory)
 
     def _load_scheme_into_ui(self) -> None:
         scheme = self._selected_scheme()
         self.cfg.active_scheme = scheme.name
-        lines = []
-        for src in scheme.source_dirs:
-            lines.append(f"{src.path}|{src.kind.value}")
-        self.txt_source_dirs.delete("1.0", "end")
-        self.txt_source_dirs.insert("1.0", _join_lines(lines))
         self.var_include_version.set(scheme.include_version)
         self.var_include_env.set(scheme.include_env_summary)
         self.var_prefix.set(scheme.archive_prefix)
         self._load_rules_into_ui()
-        self._sync_run_sources_from_scheme()
 
     def _load_rules_into_ui(self) -> None:
         scheme = self.cfg.get_active_scheme()
@@ -451,22 +468,10 @@ class BackuperApp(tk.Tk):
     # ------------------------------------------------------------------
     def _apply_scheme(self) -> None:
         scheme = self._selected_scheme()
-        sources = []
-        for line in _split_lines(self.txt_source_dirs.get("1.0", "end")):
-            if "|" not in line:
-                continue
-            path, kind = line.split("|", 1)
-            try:
-                dtype = DirType(kind.strip().lower())
-            except ValueError:
-                dtype = DirType.PROJECT_SOURCE
-            sources.append({"path": path.strip(), "kind": dtype.value})
-        scheme.source_dirs = [SourceDir.from_dict(d) for d in sources]
         scheme.include_version = bool(self.var_include_version.get())
         scheme.include_env_summary = bool(self.var_include_env.get())
         scheme.archive_prefix = self.var_prefix.get().strip() or "opi-backup"
         self.cfg.active_scheme = scheme.name
-        self._sync_run_sources_from_scheme()
         self._log(f"已应用方案修改: {scheme.name}")
 
     def _apply_rules(self) -> None:
@@ -619,8 +624,13 @@ class BackuperApp(tk.Tk):
         self._logs.put(message)
 
     def _validate_run_selection(self) -> bool:
-        if not self._parsed_run_sources():
-            messagebox.showerror("参数错误", "请至少指定一个备份源目录。")
+        sources = self._parsed_run_sources()
+        if not sources:
+            messagebox.showerror("参数错误", "请指定一个备份源目录。")
+            return False
+        source_path = Path(sources[0].path).expanduser()
+        if not source_path.is_dir():
+            messagebox.showerror("参数错误", f"备份源目录不存在或不是目录: {source_path}")
             return False
         return True
 
