@@ -38,7 +38,7 @@ class Trigger(str, Enum):
 
 @dataclass
 class SourceDir:
-    """方案中的一个源目录，路径为 ``~`` 下路径。"""
+    """方案中的一个源目录，路径可为任意本地路径。"""
 
     path: str
     kind: DirType = DirType.PROJECT_SOURCE

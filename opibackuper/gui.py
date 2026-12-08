@@ -25,7 +25,7 @@ from .scheduler import generate_files
 from .space import SpaceMonitor
 
 TAB_NAMES = [
-    "仪表盘", "备份方案", "排除规则", "本地位置", "周四提醒",
+    "仪表盘", "备份方案", "排除规则", "周四提醒",
     "备份执行", "备份包管理", "一键恢复", "软件与安装包", "日志",
 ]
 
@@ -117,7 +117,6 @@ class BackuperApp(tk.Tk):
         self._build_dashboard(self.tabs["仪表盘"])
         self._build_schemes(self.tabs["备份方案"])
         self._build_rules(self.tabs["排除规则"])
-        self._build_locations(self.tabs["本地位置"])
         self._build_reminder(self.tabs["周四提醒"])
         self._build_run(self.tabs["备份执行"])
         self._build_packages(self.tabs["备份包管理"])
@@ -139,7 +138,7 @@ class BackuperApp(tk.Tk):
         self.lbl_next_reminder.pack(anchor="w", padx=8, pady=4)
         self.lbl_last_backup = ttk.Label(lf, text="上次备份: 尚无记录")
         self.lbl_last_backup.pack(anchor="w", padx=8, pady=4)
-        self.lbl_root = ttk.Label(lf, text="备份根目录: -")
+        self.lbl_root = ttk.Label(lf, text="备份输出目录: -")
         self.lbl_root.pack(anchor="w", padx=8, pady=4)
         self.lbl_space = ttk.Label(lf, text="当前剩余 / 预算: -")
         self.lbl_space.pack(anchor="w", padx=8, pady=4)
@@ -160,7 +159,7 @@ class BackuperApp(tk.Tk):
         self.lst_schemes.bind("<<ListboxSelect>>", lambda _e: self._load_scheme_into_ui())
         right = ttk.Frame(lf)
         right.pack(side="left", fill="both", expand=True, padx=6, pady=6)
-        ttk.Label(right, text="源目录（每行：路径|类型；可用任意绝对路径；不得与备份根目录重叠）").pack(anchor="w")
+        ttk.Label(right, text="方案预设源目录（每行：路径|类型；实际备份以“备份执行”页为准）").pack(anchor="w")
         self.txt_source_dirs = tk.Text(right, height=8, wrap="none")
         self.txt_source_dirs.pack(fill="both", expand=True, pady=4)
         row = ttk.Frame(right)
@@ -200,27 +199,6 @@ class BackuperApp(tk.Tk):
         txt.pack(fill="both", expand=True, padx=4, pady=4)
         return txt
 
-    def _build_locations(self, parent) -> None:
-        pad = {"padx": 8, "pady": 6}
-        lf = ttk.LabelFrame(parent, text="本地位置")
-        lf.pack(fill="x", **pad)
-        self.var_backup_root = tk.StringVar()
-        self.var_import_root = tk.StringVar()
-        for label, var, cmd in (
-            ("备份根目录", self.var_backup_root, self._pick_backup_root),
-            ("导入来源目录", self.var_import_root, self._pick_import_root),
-        ):
-            row = ttk.Frame(lf)
-            row.pack(fill="x", padx=6, pady=6)
-            ttk.Label(row, text=label, width=14).pack(side="left")
-            ttk.Entry(row, textvariable=var).pack(side="left", fill="x", expand=True, padx=4)
-            ttk.Button(row, text="浏览…", command=cmd).pack(side="left")
-        self.lbl_loc_space = ttk.Label(lf, text="当前剩余 / 预算: -")
-        self.lbl_loc_space.pack(anchor="w", padx=10, pady=4)
-        self.lbl_loc_scope = ttk.Label(lf, text="源目录可为任意本地路径；不得与备份根目录重叠；包内按源目录父级保存相对路径。", foreground="#666")
-        self.lbl_loc_scope.pack(anchor="w", padx=10, pady=4)
-        ttk.Button(parent, text="刷新空间", command=self._refresh_dashboard).pack(pady=6)
-
     def _build_reminder(self, parent) -> None:
         pad = {"padx": 8, "pady": 6}
         lf = ttk.LabelFrame(parent, text="周四晚提醒")
@@ -240,6 +218,30 @@ class BackuperApp(tk.Tk):
 
     def _build_run(self, parent) -> None:
         pad = {"padx": 8, "pady": 6}
+        self.var_backup_root = tk.StringVar()
+
+        setup = ttk.LabelFrame(parent, text="本次备份设置")
+        setup.pack(fill="x", **pad)
+        ttk.Label(setup, text="备份源目录（每行：路径|类型；可用任意绝对路径）").pack(anchor="w", padx=6, pady=(6, 0))
+        self.txt_run_sources = tk.Text(setup, height=5, wrap="none")
+        self.txt_run_sources.pack(fill="x", padx=6, pady=4)
+        src_bar = ttk.Frame(setup)
+        src_bar.pack(fill="x", padx=6, pady=(0, 6))
+        ttk.Button(src_bar, text="添加目录…", command=self._add_run_source).pack(side="left")
+        ttk.Button(src_bar, text="从当前方案载入", command=self._sync_run_sources_from_scheme).pack(side="left", padx=6)
+
+        out_row = ttk.Frame(setup)
+        out_row.pack(fill="x", padx=6, pady=6)
+        ttk.Label(out_row, text="备份输出目录:").pack(side="left")
+        ttk.Entry(out_row, textvariable=self.var_backup_root).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(out_row, text="浏览…", command=self._pick_backup_root).pack(side="left")
+        ttk.Button(out_row, text="打开输出目录", command=self._open_output).pack(side="left", padx=6)
+        ttk.Label(
+            setup,
+            text="源目录与输出目录不得重叠；预扫描日志会显示本次源目录和输出目录。",
+            foreground="#666",
+        ).pack(fill="x", padx=6, pady=(0, 6))
+
         bar = ttk.Frame(parent)
         bar.pack(fill="x", **pad)
         self.btn_scan = ttk.Button(bar, text="实时预扫描", command=self._do_scan)
@@ -247,24 +249,13 @@ class BackuperApp(tk.Tk):
         self.btn_pack = ttk.Button(bar, text="开始备份", command=self._do_pack)
         self.btn_pack.pack(side="left", padx=6)
 
-        out_row = ttk.Frame(parent)
-        out_row.pack(fill="x", **pad)
-        ttk.Label(out_row, text="备份输出目录:").pack(side="left")
-        ttk.Entry(out_row, textvariable=self.var_backup_root).pack(side="left", fill="x", expand=True, padx=4)
-        ttk.Button(out_row, text="浏览…", command=self._pick_backup_root).pack(side="left")
-        ttk.Label(
-            parent,
-            text="备份包将生成到该目录；它会与“本地位置”页同步，并写入 session 供下次加载。",
-            foreground="#666",
-        ).pack(fill="x", padx=8)
-
         self.progress = ttk.Progressbar(parent, mode="determinate", maximum=100)
         self.progress.pack(fill="x", **pad)
         self.lbl_run_summary = ttk.Label(parent, text="尚未扫描。")
         self.lbl_run_summary.pack(fill="x", padx=8)
         lf = ttk.LabelFrame(parent, text="日志")
         lf.pack(fill="both", expand=True, **pad)
-        self.txt_log = tk.Text(lf, height=18, wrap="word", state="disabled")
+        self.txt_log = tk.Text(lf, height=14, wrap="word", state="disabled")
         self.txt_log.pack(fill="both", expand=True, side="left", padx=(4, 0), pady=4)
         sb = ttk.Scrollbar(lf, command=self.txt_log.yview)
         sb.pack(side="right", fill="y", pady=4)
@@ -291,8 +282,10 @@ class BackuperApp(tk.Tk):
         lf.pack(fill="x", **pad)
         self.var_package = tk.StringVar()
         self.var_target = tk.StringVar()
+        self.var_import_root = tk.StringVar()
         self.var_conflict = tk.StringVar(value="backup")
         for label, var, cmd in (
+            ("备份包来源目录", self.var_import_root, self._pick_import_root),
             ("备份包", self.var_package, self._pick_package),
             ("目标目录", self.var_target, self._pick_target),
         ):
@@ -311,6 +304,11 @@ class BackuperApp(tk.Tk):
             state="readonly",
             width=14,
         ).pack(side="left", padx=6)
+        ttk.Label(
+            lf,
+            text="备份包来源目录用于记住你从网盘手动下载备份包后保存的位置；也可用“备份包”一行临时选择任意文件。",
+            foreground="#666",
+        ).pack(fill="x", padx=6, pady=(0, 6))
         bar = ttk.Frame(parent)
         bar.pack(fill="x", **pad)
         ttk.Button(bar, text="预检与计划", command=self._do_restore_precheck).pack(side="left")
@@ -381,6 +379,38 @@ class BackuperApp(tk.Tk):
         self._refresh_packages()
         self._refresh_logs()
 
+    def _sync_run_sources_from_scheme(self) -> None:
+        scheme = self._selected_scheme()
+        lines = [f"{d.path}|{d.kind.value}" for d in scheme.source_dirs]
+        self.txt_run_sources.delete("1.0", "end")
+        self.txt_run_sources.insert("1.0", _join_lines(lines))
+
+    def _parsed_run_sources(self) -> List[SourceDir]:
+        sources = []
+        for line in _split_lines(self.txt_run_sources.get("1.0", "end")):
+            if "|" in line:
+                path, kind = line.split("|", 1)
+            else:
+                path, kind = line, DirType.PROJECT_SOURCE.value
+            try:
+                dtype = DirType(kind.strip().lower())
+            except ValueError:
+                dtype = DirType.PROJECT_SOURCE
+            sources.append({"path": path.strip(), "kind": dtype.value})
+        return [SourceDir.from_dict(item) for item in sources]
+
+    def _add_run_source(self) -> None:
+        directory = filedialog.askdirectory(title="添加备份源目录")
+        if not directory:
+            return
+        current = _split_lines(self.txt_run_sources.get("1.0", "end"))
+        if any(line.split("|", 1)[0] == directory for line in current):
+            return
+        if current:
+            self.txt_run_sources.insert("end", "\n" + directory + "|project_source")
+        else:
+            self.txt_run_sources.insert("1.0", directory + "|project_source")
+
     def _load_scheme_into_ui(self) -> None:
         scheme = self._selected_scheme()
         self.cfg.active_scheme = scheme.name
@@ -393,6 +423,7 @@ class BackuperApp(tk.Tk):
         self.var_include_env.set(scheme.include_env_summary)
         self.var_prefix.set(scheme.archive_prefix)
         self._load_rules_into_ui()
+        self._sync_run_sources_from_scheme()
 
     def _load_rules_into_ui(self) -> None:
         scheme = self.cfg.get_active_scheme()
@@ -435,6 +466,7 @@ class BackuperApp(tk.Tk):
         scheme.include_env_summary = bool(self.var_include_env.get())
         scheme.archive_prefix = self.var_prefix.get().strip() or "opi-backup"
         self.cfg.active_scheme = scheme.name
+        self._sync_run_sources_from_scheme()
         self._log(f"已应用方案修改: {scheme.name}")
 
     def _apply_rules(self) -> None:
@@ -491,24 +523,13 @@ class BackuperApp(tk.Tk):
     def _collect_session(self) -> None:
         cfg = self.cfg
         scheme = self._selected_scheme()
-        sources = []
-        for line in _split_lines(self.txt_source_dirs.get("1.0", "end")):
-            if "|" in line:
-                path, kind = line.split("|", 1)
-            else:
-                path, kind = line, DirType.PROJECT_SOURCE.value
-            try:
-                dtype = DirType(kind.strip().lower())
-            except ValueError:
-                dtype = DirType.PROJECT_SOURCE
-            sources.append({"path": path.strip(), "kind": dtype.value})
-        scheme.source_dirs = [SourceDir.from_dict(d) for d in sources]
+        scheme.source_dirs = self._parsed_run_sources()
         cfg.active_scheme = scheme.name
         cfg.session = {
             "active_scheme": scheme.name,
             "source_dirs": [d.to_dict() for d in scheme.source_dirs],
-            "backup_root": self.var_backup_root.get().strip(),
-            "import_root": self.var_import_root.get().strip(),
+            "backup_root": cfg.backup_root,
+            "import_root": cfg.import_root,
             "restore_target": self.var_target.get().strip(),
             "conflict": self.var_conflict.get(),
             "archive_format": cfg.archive_format,
@@ -516,7 +537,6 @@ class BackuperApp(tk.Tk):
 
     def _save_config(self) -> bool:
         cfg = self.cfg
-        self._collect_session()
         cfg.backup_root = self.var_backup_root.get().strip() or "~/opi-backups"
         cfg.import_root = self.var_import_root.get().strip() or cfg.backup_root
         cfg.reminder.enabled = bool(self.var_remind_enabled.get())
@@ -525,6 +545,7 @@ class BackuperApp(tk.Tk):
         except (ValueError, tk.TclError):
             cfg.reminder.weekday = 4
         cfg.reminder.time = self.var_remind_time.get().strip() or "23:00"
+        self._collect_session()
         try:
             cfg.validate_active_paths()
         except ValueError as exc:
@@ -548,17 +569,18 @@ class BackuperApp(tk.Tk):
             self._log("已恢复默认（尚未保存）。")
 
     def _pick_backup_root(self) -> None:
-        d = filedialog.askdirectory(title="选择备份根目录")
+        d = filedialog.askdirectory(title="选择备份输出目录")
         if d:
             self.var_backup_root.set(d)
 
     def _pick_import_root(self) -> None:
-        d = filedialog.askdirectory(title="选择导入来源目录")
+        d = filedialog.askdirectory(title="选择备份包来源目录")
         if d:
             self.var_import_root.set(d)
 
     def _pick_package(self) -> None:
-        f = filedialog.askopenfilename(title="选择备份包", initialdir=self.cfg.expanded_import_root())
+        initial = Path(self.var_import_root.get()).expanduser()
+        f = filedialog.askopenfilename(title="选择备份包", initialdir=str(initial))
         if f:
             self.var_package.set(f)
 
@@ -595,6 +617,26 @@ class BackuperApp(tk.Tk):
 
     def _log(self, message: str) -> None:
         self._logs.put(message)
+
+    def _validate_run_selection(self) -> bool:
+        if not self._parsed_run_sources():
+            messagebox.showerror("参数错误", "请至少指定一个备份源目录。")
+            return False
+        return True
+
+    def _log_backup_selection(self, action: str) -> None:
+        sources = self._parsed_run_sources()
+        out = self.cfg.expanded_backup_root()
+        out_text = str(out)
+        if self.cfg.backup_root != out_text:
+            out_text = f"{self.cfg.backup_root} -> {out_text}"
+        self._log(f"[{action}] 本次备份源目录（{len(sources)} 项）:")
+        for idx, src in enumerate(sources, 1):
+            src_text = str(Path(src.path).expanduser())
+            if src.path != src_text:
+                src_text = f"{src.path} -> {src_text}"
+            self._log(f"  {idx}. {src_text} | {src.kind.value}")
+        self._log(f"[{action}] 备份输出目录: {out_text}")
 
     def _drain_log(self) -> None:
         try:
@@ -647,8 +689,9 @@ class BackuperApp(tk.Tk):
         self._worker.start()
 
     def _do_scan(self) -> None:
-        if not self._save_config():
+        if not self._validate_run_selection() or not self._save_config():
             return
+        self._log_backup_selection("预扫描")
 
         def work() -> None:
             cfg = self.cfg
@@ -675,8 +718,9 @@ class BackuperApp(tk.Tk):
         self._worker_run(work)
 
     def _do_pack(self) -> None:
-        if not self._save_config():
+        if not self._validate_run_selection() or not self._save_config():
             return
+        self._log_backup_selection("备份")
 
         def work() -> None:
             cfg = self.cfg
@@ -713,7 +757,7 @@ class BackuperApp(tk.Tk):
                     self._summary("请清理空间后重试。")
                     return
                 elif choice == "location":
-                    self._summary("请到“本地位置”更换备份根目录后重试。")
+                    self._summary("请到“备份执行”更换备份输出目录后重试。")
                     return
                 else:
                     self._summary("已取消本次备份。")
@@ -801,9 +845,8 @@ class BackuperApp(tk.Tk):
             space_text = f"当前剩余 / 预算: {format_bytes(free)} / {format_bytes(budget)}"
         except OSError:
             space_text = "当前剩余 / 预算: 查询失败"
-        self.lbl_root.configure(text=f"备份根目录: {out}")
+        self.lbl_root.configure(text=f"备份输出目录: {out}")
         self.lbl_space.configure(text=space_text)
-        self.lbl_loc_space.configure(text=space_text)
         self.lbl_next_reminder.configure(
             text=f"下次提醒: 星期 {cfg.reminder.weekday} {cfg.reminder.time}"
         )

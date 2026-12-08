@@ -328,7 +328,7 @@ class Config:
         for source in self.source_paths():
             if self._path_overlaps(source, backup):
                 raise ValueError(
-                    f"源目录与备份根目录不允许重叠: 源={source}, 备份根目录={backup}"
+                    f"源目录与备份输出目录不允许重叠: 源={source}, 输出={backup}"
                 )
 
     def audit_log_path(self) -> Path:
