@@ -169,6 +169,7 @@ class Config:
     reminder: ReminderConfig = field(default_factory=ReminderConfig)
     space: SpaceConfig = field(default_factory=SpaceConfig)
     audit_log: str = ""
+    session: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -184,6 +185,7 @@ class Config:
             "reminder": self.reminder.to_dict(),
             "space": self.space.to_dict(),
             "audit_log": self.audit_log,
+            "session": dict(self.session),
         }
 
     @classmethod
@@ -225,6 +227,7 @@ class Config:
             reminder=ReminderConfig.from_dict(reminder_data if isinstance(reminder_data, dict) else {}),
             space=SpaceConfig.from_dict(space_data if isinstance(space_data, dict) else {}),
             audit_log=str(data.get("audit_log", "")),
+            session=dict(data.get("session", {})) if isinstance(data.get("session", {}), dict) else {},
         )
 
     @classmethod
@@ -283,6 +286,7 @@ class Config:
             reminder=ReminderConfig(),
             space=SpaceConfig(),
             audit_log="",
+            session={},
         )
 
     def get_active_scheme(self) -> Scheme:
@@ -301,6 +305,31 @@ class Config:
 
     def expanded_import_root(self) -> Path:
         return Path(os.path.expanduser(self.import_root)).resolve()
+
+    def source_paths(self, scheme=None) -> List[Path]:
+        scheme = scheme or self.get_active_scheme()
+        return [Path(os.path.expanduser(s.path)).resolve() for s in scheme.source_dirs]
+
+    @staticmethod
+    def _path_overlaps(a: Path, b: Path) -> bool:
+        try:
+            a.relative_to(b)
+            return True
+        except ValueError:
+            pass
+        try:
+            b.relative_to(a)
+            return True
+        except ValueError:
+            return False
+
+    def validate_active_paths(self) -> None:
+        backup = self.expanded_backup_root()
+        for source in self.source_paths():
+            if self._path_overlaps(source, backup):
+                raise ValueError(
+                    f"源目录与备份根目录不允许重叠: 源={source}, 备份根目录={backup}"
+                )
 
     def audit_log_path(self) -> Path:
         if self.audit_log:

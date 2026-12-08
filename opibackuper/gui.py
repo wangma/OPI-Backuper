@@ -102,6 +102,7 @@ class BackuperApp(tk.Tk):
         self._build_ui()
         self._load_into_ui()
         self.after(100, self._drain_log)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
@@ -159,7 +160,7 @@ class BackuperApp(tk.Tk):
         self.lst_schemes.bind("<<ListboxSelect>>", lambda _e: self._load_scheme_into_ui())
         right = ttk.Frame(lf)
         right.pack(side="left", fill="both", expand=True, padx=6, pady=6)
-        ttk.Label(right, text="源目录（每行：路径|类型，类型=source/doc/config/dependency/installer）").pack(anchor="w")
+        ttk.Label(right, text="源目录（每行：路径|类型；可用任意绝对路径；不得与备份根目录重叠）").pack(anchor="w")
         self.txt_source_dirs = tk.Text(right, height=8, wrap="none")
         self.txt_source_dirs.pack(fill="both", expand=True, pady=4)
         row = ttk.Frame(right)
@@ -331,16 +332,37 @@ class BackuperApp(tk.Tk):
 
     def _load_into_ui(self) -> None:
         cfg = self.cfg
+        session = cfg.session
+        if session.get("active_scheme") and any(s.name == session["active_scheme"] for s in cfg.schemes):
+            cfg.active_scheme = session["active_scheme"]
+        if session.get("source_dirs"):
+            scheme = cfg.get_active_scheme()
+            scheme.source_dirs = [SourceDir.from_dict(d) for d in session["source_dirs"] if isinstance(d, dict)]
+        if session.get("backup_root"):
+            cfg.backup_root = str(session["backup_root"])
+        if session.get("import_root"):
+            cfg.import_root = str(session["import_root"])
+        if session.get("archive_format") in ("zip", "tar.gz"):
+            cfg.archive_format = str(session["archive_format"])
         self.var_backup_root.set(cfg.backup_root)
         self.var_import_root.set(cfg.import_root)
         self.var_remind_enabled.set(cfg.reminder.enabled)
         self.var_weekday.set(cfg.reminder.weekday)
         self.var_remind_time.set(cfg.reminder.time)
+        if session.get("restore_target"):
+            self.var_target.set(str(session["restore_target"]))
+        if session.get("conflict") in ("skip", "overwrite", "backup", "rename"):
+            self.var_conflict.set(str(session["conflict"]))
         self.lst_schemes.delete(0, "end")
         for scheme in cfg.schemes:
             self.lst_schemes.insert("end", scheme.name)
         if cfg.schemes:
-            self.lst_schemes.selection_set(0)
+            selected = 0
+            for idx, scheme in enumerate(cfg.schemes):
+                if scheme.name == cfg.active_scheme:
+                    selected = idx
+                    break
+            self.lst_schemes.selection_set(selected)
             self._load_scheme_into_ui()
         self._load_rules_into_ui()
         self._refresh_dashboard()
@@ -348,7 +370,8 @@ class BackuperApp(tk.Tk):
         self._refresh_logs()
 
     def _load_scheme_into_ui(self) -> None:
-        scheme = self.cfg.get_active_scheme()
+        scheme = self._selected_scheme()
+        self.cfg.active_scheme = scheme.name
         lines = []
         for src in scheme.source_dirs:
             lines.append(f"{src.path}|{src.kind.value}")
@@ -453,8 +476,35 @@ class BackuperApp(tk.Tk):
         self.lst_schemes.selection_set(0)
         self._load_scheme_into_ui()
 
-    def _save_config(self) -> None:
+    def _collect_session(self) -> None:
         cfg = self.cfg
+        scheme = self._selected_scheme()
+        sources = []
+        for line in _split_lines(self.txt_source_dirs.get("1.0", "end")):
+            if "|" in line:
+                path, kind = line.split("|", 1)
+            else:
+                path, kind = line, DirType.PROJECT_SOURCE.value
+            try:
+                dtype = DirType(kind.strip().lower())
+            except ValueError:
+                dtype = DirType.PROJECT_SOURCE
+            sources.append({"path": path.strip(), "kind": dtype.value})
+        scheme.source_dirs = [SourceDir.from_dict(d) for d in sources]
+        cfg.active_scheme = scheme.name
+        cfg.session = {
+            "active_scheme": scheme.name,
+            "source_dirs": [d.to_dict() for d in scheme.source_dirs],
+            "backup_root": self.var_backup_root.get().strip(),
+            "import_root": self.var_import_root.get().strip(),
+            "restore_target": self.var_target.get().strip(),
+            "conflict": self.var_conflict.get(),
+            "archive_format": cfg.archive_format,
+        }
+
+    def _save_config(self) -> bool:
+        cfg = self.cfg
+        self._collect_session()
         cfg.backup_root = self.var_backup_root.get().strip() or "~/opi-backups"
         cfg.import_root = self.var_import_root.get().strip() or cfg.backup_root
         cfg.reminder.enabled = bool(self.var_remind_enabled.get())
@@ -463,8 +513,20 @@ class BackuperApp(tk.Tk):
         except (ValueError, tk.TclError):
             cfg.reminder.weekday = 4
         cfg.reminder.time = self.var_remind_time.get().strip() or "23:00"
+        try:
+            cfg.validate_active_paths()
+        except ValueError as exc:
+            messagebox.showerror("路径冲突", str(exc))
+            return False
         cfg.save(self.config_path)
-        self._log(f"配置已保存: {self.config_path}")
+        self._log(f"配置已保存（含上次选择）: {self.config_path}")
+        return True
+
+    def _on_close(self) -> None:
+        try:
+            self._save_config()
+        finally:
+            self.destroy()
 
     def _reset_defaults(self) -> None:
         if messagebox.askyesno("恢复默认", "确定恢复所有设置为默认值？"):
@@ -573,7 +635,8 @@ class BackuperApp(tk.Tk):
         self._worker.start()
 
     def _do_scan(self) -> None:
-        self._save_config()
+        if not self._save_config():
+            return
 
         def work() -> None:
             cfg = self.cfg
@@ -600,7 +663,8 @@ class BackuperApp(tk.Tk):
         self._worker_run(work)
 
     def _do_pack(self) -> None:
-        self._save_config()
+        if not self._save_config():
+            return
 
         def work() -> None:
             cfg = self.cfg

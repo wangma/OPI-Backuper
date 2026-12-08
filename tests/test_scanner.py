@@ -84,5 +84,21 @@ class TestScanner(unittest.TestCase):
             self.assertIn("project/.gitignore", rels)
 
 
+    def test_source_outside_home_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "oldsystem"
+            work.mkdir()
+            (work / "main.py").write_text("x=1", encoding="utf-8")
+            cfg = Config()
+            scheme = Scheme(
+                name="external",
+                source_dirs=[SourceDir(str(work), DirType.PROJECT_SOURCE)],
+            )
+            with mock.patch("opibackuper.scanner.Path.home", return_value=Path("/home/someone")):
+                result = Scanner(cfg, scheme).scan()
+            rels = {e.rel for e in result.entries}
+            self.assertIn("oldsystem/main.py", rels)
+
+
 if __name__ == "__main__":
     unittest.main()

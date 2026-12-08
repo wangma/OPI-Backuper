@@ -44,6 +44,15 @@ def _load_config(args: argparse.Namespace) -> Config:
     return Config.load(path)
 
 
+def _validate_paths(cfg: Config) -> bool:
+    try:
+        cfg.validate_active_paths()
+        return True
+    except ValueError as exc:
+        print(f"[路径错误] {exc}")
+        return False
+
+
 def _output_exclude(cfg: Config) -> list:
     home = Path.home().resolve()
     out = cfg.expanded_backup_root()
@@ -77,6 +86,8 @@ def _console_decision(timeout: int, valid: Dict[str, str]) -> Optional[str]:
 # ---------------------------------------------------------------------------
 def cmd_scan(args: argparse.Namespace) -> int:
     cfg = _load_config(args)
+    if not _validate_paths(cfg):
+        return 2
     scheme = cfg.get_active_scheme()
     audit = make_audit(cfg)
     cfg.expanded_backup_root().mkdir(parents=True, exist_ok=True)
@@ -150,6 +161,8 @@ def _insufficient_flow(
 
 def cmd_pack(args: argparse.Namespace) -> int:
     cfg = _load_config(args)
+    if not _validate_paths(cfg):
+        return 2
     scheme = cfg.get_active_scheme()
     audit = make_audit(cfg)
     out = cfg.expanded_backup_root()

@@ -53,6 +53,29 @@ class TestConfigMigration(unittest.TestCase):
         self.assertEqual(restored.space.budget_ratio, 0.5)
         self.assertEqual(restored.reminder.time, "23:00")
 
+    def test_overlap_validation(self):
+        cfg = Config()
+        cfg.backup_root = "/tmp/backup"
+        cfg.session = {}
+        scheme = cfg.get_active_scheme()
+        scheme.source_dirs = []
+        cfg.validate_active_paths()
+        from opibackuper.models import DirType, SourceDir
+
+        scheme.source_dirs = [SourceDir("/tmp/backup/project", DirType.PROJECT_SOURCE)]
+        with self.assertRaises(ValueError):
+            cfg.validate_active_paths()
+
+        scheme.source_dirs = [SourceDir("/mnt/tf-system-copy/26-09-25-back", DirType.PROJECT_SOURCE)]
+        cfg.validate_active_paths()
+
+    def test_session_roundtrip(self):
+        cfg = Config()
+        cfg.session = {"backup_root": "/mnt/tf", "restore_target": "/tmp/restore"}
+        restored = Config.from_dict(cfg.to_dict())
+        self.assertEqual(restored.session["backup_root"], "/mnt/tf")
+        self.assertEqual(restored.session["restore_target"], "/tmp/restore")
+
     def test_invalid_values_fallback(self):
         cfg = Config.from_dict({"version": 2, "archive_format": "rar", "space": {"budget_ratio": "bad"}})
         self.assertEqual(cfg.archive_format, "zip")

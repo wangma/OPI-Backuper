@@ -48,7 +48,7 @@ class Scanner:
         if additional_excludes:
             self.extra_excludes.extend(str(x).lower().replace("\\", "/") for x in additional_excludes)
         self.max_bytes = int(config.max_file_size_mb) * 1024 * 1024 if config.max_file_size_mb > 0 else 0
-        self.source_specs: List[Tuple[Path, DirType]] = []
+        self.source_specs: List[Tuple[Path, DirType, Path]] = []
         self._build_specs()
 
     # ------------------------------------------------------------------
@@ -66,11 +66,8 @@ class Scanner:
                 self.progress(f"[预扫描] 源目录不存在: {src.path}")
                 self._anomaly(f"源目录不存在: {src.path}")
                 continue
-            if not _under(raw, self.home):
-                self.progress(f"[预扫描] 源目录超出 ~，跳过: {src.path}")
-                self._anomaly(f"源目录超出 ~: {src.path}")
-                continue
-            self.source_specs.append((raw, src.kind))
+            base = self.home if raw == self.home else raw.parent
+            self.source_specs.append((raw, src.kind, base))
         if not self.source_specs:
             self.progress("[预扫描] 没有可用源目录。")
 
@@ -82,20 +79,29 @@ class Scanner:
     def _type_for(self, path: Path) -> Optional[DirType]:
         best_path: Optional[Path] = None
         best_kind: Optional[DirType] = None
-        for root, kind in self.source_specs:
+        for root, kind, _base in self.source_specs:
             if path == root or _under(path, root):
                 if best_path is None or len(str(root)) > len(str(best_path)):
                     best_path, best_kind = root, kind
         return best_kind
 
     @staticmethod
-    def _rel_home(path: Path, home: Path) -> str:
+    def _rel_to_base(path: Path, base: Path) -> str:
         try:
-            rel = path.resolve().relative_to(home)
+            rel = path.resolve().relative_to(base)
             value = str(rel).replace("\\", "/")
             return "." if value in ("", ".") else value
         except (ValueError, OSError):
             return str(path).replace("\\", "/")
+
+    def _base_for(self, path: Path) -> Path:
+        best_root: Optional[Path] = None
+        best_base = self.home
+        for root, _kind, base in self.source_specs:
+            if path == root or _under(path, root):
+                if best_root is None or len(str(root)) > len(str(best_root)):
+                    best_root, best_base = root, base
+        return best_base
 
     def _match_globs(self, rel_low: str, name_low: str, patterns: List[str]) -> bool:
         for pattern in patterns:
@@ -103,19 +109,19 @@ class Scanner:
                 return True
         return False
 
-    def _excluded_dir(self, name: str, rel: str) -> bool:
+    def _excluded_dir(self, name: str, rel: str, base: Path) -> bool:
         low = name.lower()
         rel_low = rel.lower()
-        if self.exclude_home_dotfiles and "/" not in rel and name.startswith("."):
+        if self.exclude_home_dotfiles and base == self.home and "/" not in rel and name.startswith("."):
             return True
         if low in self.exclude_dirs:
             return True
         return self._match_globs(rel_low, low, self.extra_excludes)
 
-    def _excluded_file(self, name: str, rel: str) -> bool:
+    def _excluded_file(self, name: str, rel: str, base: Path) -> bool:
         low = name.lower()
         rel_low = rel.lower()
-        if self.exclude_home_dotfiles and "/" not in rel and name.startswith("."):
+        if self.exclude_home_dotfiles and base == self.home and "/" not in rel and name.startswith("."):
             return True
         for pattern in self.exclude_files:
             if fnmatch.fnmatch(low, pattern):
@@ -136,9 +142,9 @@ class Scanner:
         visited_rel: Set[str] = set()
         non_empty: Set[str] = set()
 
-        for root, _kind in self.source_specs:
+        for root, _kind, base in self.source_specs:
             if root.is_file():
-                self._add_file(root, result, non_empty)
+                self._add_file(root, result, non_empty, base)
                 continue
             stack: List[Path] = [root]
             while stack:
@@ -147,7 +153,7 @@ class Scanner:
                 if resolved in seen_dirs:
                     continue
                 seen_dirs.add(resolved)
-                rel_dir = self._rel_home(current, self.home)
+                rel_dir = self._rel_to_base(current, base)
                 if rel_dir and rel_dir != ".":
                     visited_rel.add(rel_dir)
                 try:
@@ -157,7 +163,7 @@ class Scanner:
                     continue
                 for entry in entries:
                     name = entry.name
-                    rel = os.path.relpath(entry.path, str(self.home)).replace("\\", "/")
+                    rel = os.path.relpath(entry.path, str(base)).replace("\\", "/")
                     try:
                         is_dir = entry.is_dir(follow_symlinks=self.follow_symlinks)
                         is_file = entry.is_file(follow_symlinks=self.follow_symlinks)
@@ -169,20 +175,12 @@ class Scanner:
                         self._anomaly(f"跳过符号链接: {entry.path}")
                         continue
                     if is_dir:
-                        if self._excluded_dir(name, rel) and not self._forced(name, rel):
+                        if self._excluded_dir(name, rel, base) and not self._forced(name, rel):
                             self._record_excluded(result, rel)
-                            continue
-                        try:
-                            resolved_child = Path(entry.path).resolve()
-                        except OSError:
-                            self._anomaly(f"无法解析路径: {entry.path}")
-                            continue
-                        if not _under(resolved_child, self.home):
-                            self._anomaly(f"路径解析后超出 ~，跳过: {entry.path}")
                             continue
                         stack.append(Path(entry.path))
                     elif is_file:
-                        self._add_file(Path(entry.path), result, non_empty, rel=rel)
+                        self._add_file(Path(entry.path), result, non_empty, base, rel=rel)
                     else:
                         self._anomaly(f"跳过特殊条目: {entry.path}")
 
@@ -198,21 +196,19 @@ class Scanner:
         path: Path,
         result: ScanResult,
         non_empty: Set[str],
+        base: Path,
         rel: Optional[str] = None,
     ) -> None:
         name = path.name
         if rel is None:
-            rel = os.path.relpath(str(path), str(self.home)).replace("\\", "/")
-        if self._excluded_file(name, rel) and not self._forced(name, rel):
+            rel = self._rel_to_base(path, base)
+        if self._excluded_file(name, rel, base) and not self._forced(name, rel):
             self._record_excluded(result, rel)
             return
         try:
             resolved = path.resolve()
         except OSError:
             self._anomaly(f"无法解析文件: {path}")
-            return
-        if not _under(resolved, self.home):
-            self._anomaly(f"文件解析后超出 ~，跳过: {path}")
             return
         try:
             size = path.stat().st_size
@@ -226,12 +222,12 @@ class Scanner:
         if kind is None:
             self._record_excluded(result, rel)
             return
-        rel_home = self._rel_home(path, self.home)
-        result.entries.append(ScanEntry(path=path, rel=rel_home, kind=kind, size=size))
+        final_rel = self._rel_to_base(path, base)
+        result.entries.append(ScanEntry(path=path, rel=final_rel, kind=kind, size=size))
         result.normal.add(size)
         if kind.in_degraded:
             result.degraded.add(size)
-        parts = rel_home.split("/")
+        parts = final_rel.split("/")
         for i in range(1, len(parts)):
             non_empty.add("/".join(parts[:i]))
 
