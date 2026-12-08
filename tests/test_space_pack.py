@@ -40,7 +40,7 @@ class TestSpaceMonitor(unittest.TestCase):
 class TestPackerNaming(unittest.TestCase):
     def test_degraded_marker_in_filename(self):
         cfg = Config()
-        scheme = cfg.active_scheme()
+        scheme = cfg.get_active_scheme()
         with tempfile.TemporaryDirectory() as tmp:
             monitor = mock.Mock()
             monitor.snapshots = []

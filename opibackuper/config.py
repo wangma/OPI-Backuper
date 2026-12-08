@@ -285,7 +285,7 @@ class Config:
             audit_log="",
         )
 
-    def active_scheme(self) -> Scheme:
+    def get_active_scheme(self) -> Scheme:
         for scheme in self.schemes:
             if scheme.name == self.active_scheme:
                 return scheme

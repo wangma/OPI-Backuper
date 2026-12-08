@@ -77,7 +77,7 @@ def _console_decision(timeout: int, valid: Dict[str, str]) -> Optional[str]:
 # ---------------------------------------------------------------------------
 def cmd_scan(args: argparse.Namespace) -> int:
     cfg = _load_config(args)
-    scheme = cfg.active_scheme()
+    scheme = cfg.get_active_scheme()
     audit = make_audit(cfg)
     cfg.expanded_backup_root().mkdir(parents=True, exist_ok=True)
     monitor = SpaceMonitor(cfg, cfg.expanded_backup_root(), progress=print, log=audit.log)
@@ -150,7 +150,7 @@ def _insufficient_flow(
 
 def cmd_pack(args: argparse.Namespace) -> int:
     cfg = _load_config(args)
-    scheme = cfg.active_scheme()
+    scheme = cfg.get_active_scheme()
     audit = make_audit(cfg)
     out = cfg.expanded_backup_root()
     out.mkdir(parents=True, exist_ok=True)
@@ -281,7 +281,7 @@ def cmd_gui(args: argparse.Namespace) -> int:
 
 def cmd_remind(args: argparse.Namespace) -> int:
     cfg = _load_config(args)
-    scheme = cfg.active_scheme()
+    scheme = cfg.get_active_scheme()
     out = cfg.expanded_backup_root()
     out.mkdir(parents=True, exist_ok=True)
     monitor = SpaceMonitor(cfg, out, progress=print)

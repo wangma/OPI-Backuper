@@ -166,7 +166,8 @@ class Packer:
             if idx % 200 == 0:
                 self.progress(f"[打包] 哈希进度 {idx}/{len(entries)}")
 
-        valid_entries = [e for e in entries if any(h.rel == e.rel for h in hashes)]
+        hash_rels = {h.rel for h in hashes}
+        valid_entries = [e for e in entries if e.rel in hash_rels]
         meta = self._build_meta(valid_entries, hashes)
         meta.archive_name = archive_name
         manifest_text = json.dumps(meta.to_dict(), ensure_ascii=False, indent=2)

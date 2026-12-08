@@ -32,7 +32,7 @@ class TestConfigMigration(unittest.TestCase):
         self.assertEqual(cfg.max_file_size_mb, 200)
         self.assertTrue(cfg.follow_symlinks)
 
-        scheme = cfg.active_scheme()
+        scheme = cfg.get_active_scheme()
         self.assertEqual(scheme.name, "迁移方案 V1")
         self.assertEqual(scheme.archive_prefix, "old-prefix")
         self.assertEqual(scheme.exclude_dirs, [".git", "node_modules"])

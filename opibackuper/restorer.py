@@ -13,7 +13,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from .config import Config
 from .models import PackageMeta, PackageType, RestoreAction, RestoreReport
-from .space import sha256_of_file
+from .packer import sha256_of_file
 
 ProgressCb = Optional[Callable[[str], None]]
 

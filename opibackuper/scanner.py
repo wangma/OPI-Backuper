@@ -51,9 +51,16 @@ class Scanner:
         self._build_specs()
 
     # ------------------------------------------------------------------
+    def _expand(self, value: str) -> Path:
+        if value == "~":
+            return self.home
+        if value.startswith("~/"):
+            return self.home / value[2:]
+        return Path(os.path.expanduser(value))
+
     def _build_specs(self) -> None:
         for src in self.scheme.source_dirs:
-            raw = Path(os.path.expanduser(src.path)).resolve()
+            raw = self._expand(src.path).resolve()
             if not raw.exists():
                 self.progress(f"[预扫描] 源目录不存在: {src.path}")
                 self._anomaly(f"源目录不存在: {src.path}")

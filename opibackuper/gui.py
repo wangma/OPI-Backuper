@@ -348,7 +348,7 @@ class BackuperApp(tk.Tk):
         self._refresh_logs()
 
     def _load_scheme_into_ui(self) -> None:
-        scheme = self.cfg.active_scheme()
+        scheme = self.cfg.get_active_scheme()
         lines = []
         for src in scheme.source_dirs:
             lines.append(f"{src.path}|{src.kind.value}")
@@ -360,7 +360,7 @@ class BackuperApp(tk.Tk):
         self._load_rules_into_ui()
 
     def _load_rules_into_ui(self) -> None:
-        scheme = self.cfg.active_scheme()
+        scheme = self.cfg.get_active_scheme()
         self.txt_ex_dirs.delete("1.0", "end")
         self.txt_ex_dirs.insert("1.0", _join_lines(scheme.exclude_dirs))
         self.txt_ex_files.delete("1.0", "end")
@@ -375,12 +375,12 @@ class BackuperApp(tk.Tk):
     def _selected_scheme(self):
         selection = self.lst_schemes.curselection()
         if not selection:
-            return self.cfg.active_scheme()
+            return self.cfg.get_active_scheme()
         name = self.lst_schemes.get(selection[0])
         for scheme in self.cfg.schemes:
             if scheme.name == name:
                 return scheme
-        return self.cfg.active_scheme()
+        return self.cfg.get_active_scheme()
 
     # ------------------------------------------------------------------
     def _apply_scheme(self) -> None:
@@ -577,7 +577,7 @@ class BackuperApp(tk.Tk):
 
         def work() -> None:
             cfg = self.cfg
-            scheme = cfg.active_scheme()
+            scheme = cfg.get_active_scheme()
             out = cfg.expanded_backup_root()
             out.mkdir(parents=True, exist_ok=True)
             monitor = SpaceMonitor(cfg, out, progress=self._log, log=make_audit(cfg).log)
@@ -604,7 +604,7 @@ class BackuperApp(tk.Tk):
 
         def work() -> None:
             cfg = self.cfg
-            scheme = cfg.active_scheme()
+            scheme = cfg.get_active_scheme()
             audit = make_audit(cfg)
             out = cfg.expanded_backup_root()
             out.mkdir(parents=True, exist_ok=True)
