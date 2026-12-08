@@ -217,7 +217,7 @@ class BackuperApp(tk.Tk):
             ttk.Button(row, text="浏览…", command=cmd).pack(side="left")
         self.lbl_loc_space = ttk.Label(lf, text="当前剩余 / 预算: -")
         self.lbl_loc_space.pack(anchor="w", padx=10, pady=4)
-        self.lbl_loc_scope = ttk.Label(lf, text="备份源仅允许 ~ 目录下；备份包内使用相对路径。", foreground="#666")
+        self.lbl_loc_scope = ttk.Label(lf, text="源目录可为任意本地路径；不得与备份根目录重叠；包内按源目录父级保存相对路径。", foreground="#666")
         self.lbl_loc_scope.pack(anchor="w", padx=10, pady=4)
         ttk.Button(parent, text="刷新空间", command=self._refresh_dashboard).pack(pady=6)
 
@@ -246,6 +246,18 @@ class BackuperApp(tk.Tk):
         self.btn_scan.pack(side="left")
         self.btn_pack = ttk.Button(bar, text="开始备份", command=self._do_pack)
         self.btn_pack.pack(side="left", padx=6)
+
+        out_row = ttk.Frame(parent)
+        out_row.pack(fill="x", **pad)
+        ttk.Label(out_row, text="备份输出目录:").pack(side="left")
+        ttk.Entry(out_row, textvariable=self.var_backup_root).pack(side="left", fill="x", expand=True, padx=4)
+        ttk.Button(out_row, text="浏览…", command=self._pick_backup_root).pack(side="left")
+        ttk.Label(
+            parent,
+            text="备份包将生成到该目录；它会与“本地位置”页同步，并写入 session 供下次加载。",
+            foreground="#666",
+        ).pack(fill="x", padx=8)
+
         self.progress = ttk.Progressbar(parent, mode="determinate", maximum=100)
         self.progress.pack(fill="x", **pad)
         self.lbl_run_summary = ttk.Label(parent, text="尚未扫描。")
