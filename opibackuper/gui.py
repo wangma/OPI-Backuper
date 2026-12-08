@@ -98,6 +98,7 @@ class BackuperApp(tk.Tk):
         self._worker: Optional[threading.Thread] = None
         self._last_report = None
         self._scan_result = None
+        self._scan_signature = None
 
         self._build_ui()
         self._load_into_ui()
@@ -146,7 +147,7 @@ class BackuperApp(tk.Tk):
         self.lbl_estimate.pack(anchor="w", padx=8, pady=4)
         box = ttk.Frame(parent)
         box.pack(fill="x", **pad)
-        ttk.Button(box, text="开始备份", command=lambda: self._switch_run("pack")).pack(side="left", padx=4)
+        ttk.Button(box, text="前往备份执行", command=lambda: self._switch_run("pack")).pack(side="left", padx=4)
         ttk.Button(box, text="一键恢复", command=lambda: self.nb.select(self.tabs["一键恢复"])).pack(side="left", padx=4)
         ttk.Button(box, text="刷新状态", command=self._refresh_dashboard).pack(side="left", padx=4)
 
@@ -265,12 +266,12 @@ class BackuperApp(tk.Tk):
         bar.pack(fill="x", **pad)
         self.btn_scan = ttk.Button(bar, text="实时预扫描", command=self._do_scan)
         self.btn_scan.pack(side="left")
-        self.btn_pack = ttk.Button(bar, text="开始备份", command=self._do_pack)
+        self.btn_pack = ttk.Button(bar, text="确认并开始备份", command=self._do_pack)
         self.btn_pack.pack(side="left", padx=6)
 
         self.progress = ttk.Progressbar(parent, mode="determinate", maximum=100)
         self.progress.pack(fill="x", **pad)
-        self.lbl_run_summary = ttk.Label(parent, text="尚未扫描。")
+        self.lbl_run_summary = ttk.Label(parent, text="尚未预扫描；请先点击“实时预扫描”。")
         self.lbl_run_summary.pack(fill="x", padx=8)
         lf = ttk.LabelFrame(parent, text="日志")
         lf.pack(fill="both", expand=True, **pad)
@@ -698,10 +699,30 @@ class BackuperApp(tk.Tk):
         self._worker = threading.Thread(target=wrapped, daemon=True)
         self._worker.start()
 
+    def _current_scan_signature(self):
+        cfg = self.cfg
+        scheme = cfg.get_active_scheme()
+        return (
+            tuple((d.path, d.kind.value) for d in self._parsed_run_sources()),
+            cfg.backup_root,
+            cfg.archive_format,
+            cfg.compression_level,
+            scheme.name,
+            tuple(scheme.exclude_dirs),
+            tuple(scheme.exclude_files),
+            tuple(scheme.exclude_exts),
+            tuple(scheme.extra_excludes),
+            tuple(scheme.extra_includes),
+            bool(scheme.exclude_home_dotfiles),
+        )
+
     def _do_scan(self) -> None:
         if not self._validate_run_selection() or not self._save_config():
             return
+        self._scan_result = None
+        self._scan_signature = self._current_scan_signature()
         self._log_backup_selection("预扫描")
+        self._summary("正在预扫描，请稍候…")
 
         def work() -> None:
             cfg = self.cfg
@@ -713,10 +734,15 @@ class BackuperApp(tk.Tk):
             result = scanner.scan()
             snap = monitor.snapshot(result.normal.bytes, result.degraded.bytes, "实时预扫描")
             self._scan_result = result
-            self._summary(
+            size_text = (
                 f"正常包 {result.normal.files} 个 / {format_bytes(result.normal.bytes)}；"
-                f"降级包 {result.degraded.files} 个 / {format_bytes(result.degraded.bytes)}；"
-                f"满足正常={snap.normal_ok}"
+                f"降级包 {result.degraded.files} 个 / {format_bytes(result.degraded.bytes)}"
+            )
+            self._log(f"[预扫描完成] {size_text}；满足正常={snap.normal_ok}")
+            self._log("[预扫描完成] 已停止，等待用户确认；请点击“确认并开始备份”继续。")
+            self._summary(
+                f"{size_text}；满足正常={snap.normal_ok}；"
+                "已停止，请确认后点击“确认并开始备份”。"
             )
             self.after(
                 0,
@@ -728,9 +754,19 @@ class BackuperApp(tk.Tk):
         self._worker_run(work)
 
     def _do_pack(self) -> None:
+        if self._scan_result is None:
+            messagebox.showinfo("请先预扫描", "请先点击“实时预扫描”，确认扫描结果后再开始备份。")
+            return
         if not self._validate_run_selection() or not self._save_config():
             return
+        if self._current_scan_signature() != self._scan_signature:
+            self._scan_result = None
+            self._scan_signature = None
+            self._summary("设置已变化，请重新执行实时预扫描。")
+            messagebox.showinfo("扫描结果已过期", "设置已变化，请重新执行实时预扫描后再开始备份。")
+            return
         self._log_backup_selection("备份")
+        self._log("[备份] 使用已确认的预扫描结果，不重新扫描。")
 
         def work() -> None:
             cfg = self.cfg
@@ -739,9 +775,8 @@ class BackuperApp(tk.Tk):
             out = cfg.expanded_backup_root()
             out.mkdir(parents=True, exist_ok=True)
             monitor = SpaceMonitor(cfg, out, progress=self._log, log=audit.log)
-            scanner = Scanner(cfg, scheme, progress=self._log)
-            result = scanner.scan()
-            snap = monitor.snapshot(result.normal.bytes, result.degraded.bytes, "预扫描完成")
+            result = self._scan_result
+            snap = monitor.snapshot(result.normal.bytes, result.degraded.bytes, "备份前复核")
             package_type = PackageType.NORMAL
             trigger = Trigger.NORMAL
             reason = ""
@@ -786,9 +821,11 @@ class BackuperApp(tk.Tk):
             report = packer.pack()
             audit.log(report.to_dict())
             self._last_report = report
+            self._scan_result = None
+            self._scan_signature = None
             self._summary(
                 f"{report.package_type.value} | {report.archive_path} | "
-                f"{format_bytes(report.archive_bytes)}"
+                f"{format_bytes(report.archive_bytes)}；下次备份请重新预扫描。"
             )
             self._refresh_dashboard()
             self._refresh_packages()
