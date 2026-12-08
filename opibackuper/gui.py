@@ -1,47 +1,102 @@
-"""图形设置界面（tkinter）。
-
-界面分三个标签页：
-1. 基本设置：扫描根目录、输出目录、压缩格式、大小上限等
-2. 规则设置：文档后缀、项目标志、排除目录/文件/后缀、自定义 glob
-3. 执行：扫描预览 + 一键打包，带进度条与日志
-
-所有耗时操作放在后台线程，通过队列回传日志，避免界面卡死。
-"""
+"""V1.2 图形界面：10 个页面，后台线程执行扫描/打包/恢复。"""
 
 from __future__ import annotations
 
+import json
+import os
 import queue
+import subprocess
+import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-from typing import List, Optional
+from typing import Dict, List, Optional
 
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+from .audit import make_audit
 from .config import Config, default_config_path
+from .models import DirType, PackageType, SourceDir, Trigger, format_bytes
 from .packer import Packer
-from .scanner import Scanner, format_bytes
+from .restorer import Restorer, SELF_INSTALL_HINT
+from .scanner import Scanner
+from .scheduler import generate_files
+from .space import SpaceMonitor
+
+TAB_NAMES = [
+    "仪表盘", "备份方案", "排除规则", "本地位置", "周四提醒",
+    "备份执行", "备份包管理", "一键恢复", "软件与安装包", "日志",
+]
 
 
 def _split_lines(text: str) -> List[str]:
-    return [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return [line.strip() for line in text.splitlines() if line.strip()]
 
 
 def _join_lines(items: List[str]) -> str:
     return "\n".join(items)
 
 
+class SpaceDecisionDialog(tk.Toplevel):
+    def __init__(self, parent, info: str, timeout: int, degraded_ok: bool) -> None:
+        super().__init__(parent)
+        self.title("空间不足决策")
+        self.geometry("560x320")
+        self.transient(parent)
+        self.grab_set()
+        self.result: Optional[str] = None
+        self._deadline = time.time() + max(1, int(timeout))
+
+        tk.Label(self, text="空间不足", font=("TkDefaultFont", 14, "bold")).pack(pady=(12, 4))
+        tk.Label(self, text=info, justify="left", wraplength=520).pack(padx=12, pady=6)
+        if not degraded_ok:
+            tk.Label(
+                self,
+                text="降级包预估也超过空间预算：不会自动备份，倒计时结束后可退出。",
+                foreground="#b00",
+                wraplength=520,
+            ).pack(padx=12, pady=4)
+        self.lbl_countdown = tk.Label(self, text="", foreground="#b00")
+        self.lbl_countdown.pack(pady=4)
+
+        bar = ttk.Frame(self)
+        bar.pack(pady=10)
+        if degraded_ok:
+            ttk.Button(bar, text="立即降级备份", command=lambda: self._choose("degrade")).pack(side="left", padx=4)
+        ttk.Button(bar, text="清理空间后重试", command=lambda: self._choose("retry")).pack(side="left", padx=4)
+        ttk.Button(bar, text="更换备份位置后重试", command=lambda: self._choose("location")).pack(side="left", padx=4)
+        ttk.Button(bar, text="取消本次备份", command=lambda: self._choose("cancel")).pack(side="left", padx=4)
+
+        self.protocol("WM_DELETE_WINDOW", lambda: None)
+        self.after(200, self._tick)
+
+    def _tick(self) -> None:
+        remaining = int(self._deadline - time.time())
+        if remaining <= 0:
+            self._choose("timeout")
+            return
+        self.lbl_countdown.configure(text=f"剩余 {remaining} 秒；无有效响应将按降级包预估决定。")
+        self.after(200, self._tick)
+
+    def _choose(self, value: str) -> None:
+        if self.result is None:
+            self.result = value
+        self.grab_release()
+        self.destroy()
+
+
 class BackuperApp(tk.Tk):
     def __init__(self, config_path: Optional[str] = None) -> None:
         super().__init__()
-        self.title("OPI-Backuper — 项目与文档一键备份")
-        self.geometry("900x680")
-        self.minsize(760, 560)
-
+        self.title("OPI-Backuper — 开发板本地全量备份与恢复")
+        self.geometry("980x760")
+        self.minsize(860, 620)
         self.config_path = Path(config_path).expanduser() if config_path else default_config_path()
         self.cfg = Config.load(self.config_path)
-
-        self._log_queue: "queue.Queue[str]" = queue.Queue()
+        self._logs: "queue.Queue[str]" = queue.Queue()
         self._worker: Optional[threading.Thread] = None
+        self._last_report = None
         self._scan_result = None
 
         self._build_ui()
@@ -49,160 +104,151 @@ class BackuperApp(tk.Tk):
         self.after(100, self._drain_log)
 
     # ------------------------------------------------------------------
-    # UI 构建
-    # ------------------------------------------------------------------
     def _build_ui(self) -> None:
-        nb = ttk.Notebook(self)
-        nb.pack(fill="both", expand=True, padx=8, pady=8)
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=8, pady=8)
+        self.tabs = {}
+        for name in TAB_NAMES:
+            frame = ttk.Frame(self.nb)
+            self.nb.add(frame, text=name)
+            self.tabs[name] = frame
 
-        self.tab_basic = ttk.Frame(nb)
-        self.tab_rules = ttk.Frame(nb)
-        self.tab_run = ttk.Frame(nb)
-        nb.add(self.tab_basic, text="基本设置")
-        nb.add(self.tab_rules, text="规则设置")
-        nb.add(self.tab_run, text="执行")
-
-        self._build_basic(self.tab_basic)
-        self._build_rules(self.tab_rules)
-        self._build_run(self.tab_run)
+        self._build_dashboard(self.tabs["仪表盘"])
+        self._build_schemes(self.tabs["备份方案"])
+        self._build_rules(self.tabs["排除规则"])
+        self._build_locations(self.tabs["本地位置"])
+        self._build_reminder(self.tabs["周四提醒"])
+        self._build_run(self.tabs["备份执行"])
+        self._build_packages(self.tabs["备份包管理"])
+        self._build_restore(self.tabs["一键恢复"])
+        self._build_software(self.tabs["软件与安装包"])
+        self._build_logs(self.tabs["日志"])
 
         bar = ttk.Frame(self)
         bar.pack(fill="x", padx=8, pady=(0, 8))
         ttk.Button(bar, text="保存配置", command=self._save_config).pack(side="left")
         ttk.Button(bar, text="恢复默认", command=self._reset_defaults).pack(side="left", padx=6)
-        ttk.Label(bar, text=f"配置文件: {self.config_path}", foreground="#666").pack(
-            side="right"
-        )
+        ttk.Label(bar, text=f"配置: {self.config_path}", foreground="#666").pack(side="right")
 
-    def _build_basic(self, parent: ttk.Frame) -> None:
-        pad = {"padx": 6, "pady": 4}
+    def _build_dashboard(self, parent) -> None:
+        pad = {"padx": 8, "pady": 6}
+        lf = ttk.LabelFrame(parent, text="状态概览")
+        lf.pack(fill="x", **pad)
+        self.lbl_next_reminder = ttk.Label(lf, text="下次提醒: 周四 23:00")
+        self.lbl_next_reminder.pack(anchor="w", padx=8, pady=4)
+        self.lbl_last_backup = ttk.Label(lf, text="上次备份: 尚无记录")
+        self.lbl_last_backup.pack(anchor="w", padx=8, pady=4)
+        self.lbl_root = ttk.Label(lf, text="备份根目录: -")
+        self.lbl_root.pack(anchor="w", padx=8, pady=4)
+        self.lbl_space = ttk.Label(lf, text="当前剩余 / 预算: -")
+        self.lbl_space.pack(anchor="w", padx=8, pady=4)
+        self.lbl_estimate = ttk.Label(lf, text="实时预计备份大小: 未扫描")
+        self.lbl_estimate.pack(anchor="w", padx=8, pady=4)
+        box = ttk.Frame(parent)
+        box.pack(fill="x", **pad)
+        ttk.Button(box, text="开始备份", command=lambda: self._switch_run("pack")).pack(side="left", padx=4)
+        ttk.Button(box, text="一键恢复", command=lambda: self.nb.select(self.tabs["一键恢复"])).pack(side="left", padx=4)
+        ttk.Button(box, text="刷新状态", command=self._refresh_dashboard).pack(side="left", padx=4)
 
-        # 扫描根目录
-        lf = ttk.LabelFrame(parent, text="扫描根目录（每行一个，支持 ~）")
+    def _build_schemes(self, parent) -> None:
+        pad = {"padx": 8, "pady": 6}
+        lf = ttk.LabelFrame(parent, text="备份方案（目录类型决定降级包范围）")
         lf.pack(fill="both", expand=True, **pad)
-        self.txt_roots = tk.Text(lf, height=7, wrap="none")
-        self.txt_roots.pack(fill="both", expand=True, padx=4, pady=4)
-        row = ttk.Frame(lf)
-        row.pack(fill="x", padx=4, pady=(0, 4))
-        ttk.Button(row, text="添加目录…", command=self._add_root).pack(side="left")
-        ttk.Button(row, text="添加家目录", command=lambda: self._append_root("~")).pack(
-            side="left", padx=4
-        )
-
-        # 输出
-        lf2 = ttk.LabelFrame(parent, text="输出")
-        lf2.pack(fill="x", **pad)
-        r1 = ttk.Frame(lf2)
-        r1.pack(fill="x", padx=4, pady=4)
-        ttk.Label(r1, text="输出目录:").pack(side="left")
-        self.var_output = tk.StringVar()
-        ttk.Entry(r1, textvariable=self.var_output).pack(side="left", fill="x", expand=True, padx=4)
-        ttk.Button(r1, text="浏览…", command=self._pick_output).pack(side="left")
-
-        r2 = ttk.Frame(lf2)
-        r2.pack(fill="x", padx=4, pady=4)
-        ttk.Label(r2, text="压缩格式:").pack(side="left")
-        self.var_format = tk.StringVar(value="zip")
-        ttk.Combobox(
-            r2, textvariable=self.var_format, values=["zip", "tar.gz"], width=10, state="readonly"
-        ).pack(side="left", padx=4)
-        ttk.Label(r2, text="压缩级别(0-9):").pack(side="left", padx=(12, 0))
-        self.var_level = tk.IntVar(value=6)
-        ttk.Spinbox(r2, from_=0, to=9, textvariable=self.var_level, width=5).pack(side="left", padx=4)
-        ttk.Label(r2, text="单文件上限(MB, 0=不限):").pack(side="left", padx=(12, 0))
-        self.var_maxsize = tk.IntVar(value=200)
-        ttk.Spinbox(r2, from_=0, to=100000, increment=50, textvariable=self.var_maxsize, width=8).pack(
-            side="left", padx=4
-        )
-
-        r3 = ttk.Frame(lf2)
-        r3.pack(fill="x", padx=4, pady=4)
-        ttk.Label(r3, text="压缩包前缀:").pack(side="left")
+        self.lst_schemes = tk.Listbox(lf, height=8)
+        self.lst_schemes.pack(side="left", fill="y", padx=6, pady=6)
+        self.lst_schemes.bind("<<ListboxSelect>>", lambda _e: self._load_scheme_into_ui())
+        right = ttk.Frame(lf)
+        right.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        ttk.Label(right, text="源目录（每行：路径|类型，类型=source/doc/config/dependency/installer）").pack(anchor="w")
+        self.txt_source_dirs = tk.Text(right, height=8, wrap="none")
+        self.txt_source_dirs.pack(fill="both", expand=True, pady=4)
+        row = ttk.Frame(right)
+        row.pack(fill="x")
+        self.var_include_version = tk.BooleanVar(value=True)
+        self.var_include_env = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row, text="记录软件版本", variable=self.var_include_version).pack(side="left")
+        ttk.Checkbutton(row, text="记录环境键名", variable=self.var_include_env).pack(side="left", padx=8)
+        ttk.Label(right, text="包名前缀:").pack(anchor="w", pady=(6, 0))
         self.var_prefix = tk.StringVar(value="opi-backup")
-        ttk.Entry(r3, textvariable=self.var_prefix, width=20).pack(side="left", padx=4)
+        ttk.Entry(right, textvariable=self.var_prefix).pack(fill="x")
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", **pad)
+        ttk.Button(bar, text="应用修改", command=self._apply_scheme).pack(side="left")
+        ttk.Button(bar, text="新增方案", command=self._add_scheme).pack(side="left", padx=6)
+        ttk.Button(bar, text="复制方案", command=self._copy_scheme).pack(side="left")
+        ttk.Button(bar, text="删除方案", command=self._delete_scheme).pack(side="left", padx=6)
 
-        # 类别开关
-        lf3 = ttk.LabelFrame(parent, text="备份类别")
-        lf3.pack(fill="x", **pad)
-        self.var_inc_docs = tk.BooleanVar(value=True)
-        self.var_inc_projects = tk.BooleanVar(value=True)
-        self.var_inc_loose = tk.BooleanVar(value=True)
-        self.var_manifest = tk.BooleanVar(value=True)
-        self.var_restore = tk.BooleanVar(value=True)
-        self.var_follow = tk.BooleanVar(value=False)
-        self.var_abs_layout = tk.BooleanVar(value=False)
-        ttk.Checkbutton(lf3, text="包含项目", variable=self.var_inc_projects).grid(
-            row=0, column=0, sticky="w", padx=6, pady=2
-        )
-        ttk.Checkbutton(lf3, text="包含文档", variable=self.var_inc_docs).grid(
-            row=0, column=1, sticky="w", padx=6, pady=2
-        )
-        ttk.Checkbutton(lf3, text="包含散落文档（项目外）", variable=self.var_inc_loose).grid(
-            row=0, column=2, sticky="w", padx=6, pady=2
-        )
-        ttk.Checkbutton(lf3, text="生成 MANIFEST.json", variable=self.var_manifest).grid(
-            row=1, column=0, sticky="w", padx=6, pady=2
-        )
-        ttk.Checkbutton(lf3, text="生成 restore.sh", variable=self.var_restore).grid(
-            row=1, column=1, sticky="w", padx=6, pady=2
-        )
-        ttk.Checkbutton(lf3, text="跟随符号链接", variable=self.var_follow).grid(
-            row=1, column=2, sticky="w", padx=6, pady=2
-        )
-        ttk.Checkbutton(
-            lf3, text="压缩包内保留绝对路径结构", variable=self.var_abs_layout
-        ).grid(row=2, column=0, columnspan=2, sticky="w", padx=6, pady=2)
-
-    def _build_rules(self, parent: ttk.Frame) -> None:
-        pad = {"padx": 6, "pady": 4}
+    def _build_rules(self, parent) -> None:
+        pad = {"padx": 8, "pady": 6}
         grid = ttk.Frame(parent)
         grid.pack(fill="both", expand=True, **pad)
         grid.columnconfigure(0, weight=1)
         grid.columnconfigure(1, weight=1)
-        grid.rowconfigure(0, weight=1)
-        grid.rowconfigure(1, weight=1)
+        self.txt_ex_dirs = self._make_box(grid, 0, 0, "排除目录名")
+        self.txt_ex_files = self._make_box(grid, 0, 1, "排除文件名模式")
+        self.txt_ex_exts = self._make_box(grid, 1, 0, "排除扩展名")
+        self.txt_ex_glob = self._make_box(grid, 1, 1, "额外排除（glob，相对 ~）")
+        self.txt_in_glob = self._make_box(grid, 2, 0, "强制包含（glob，优先于排除）")
+        ttk.Button(parent, text="应用到当前方案", command=self._apply_rules).pack(pady=6)
+        ttk.Label(parent, text="强制包含只覆盖排除规则，不改变目录类型。", foreground="#666").pack()
 
-        def make_box(r, c, title, height=8):
-            lf = ttk.LabelFrame(grid, text=title)
-            lf.grid(row=r, column=c, sticky="nsew", padx=4, pady=4)
-            txt = tk.Text(lf, height=height, wrap="none")
-            txt.pack(fill="both", expand=True, padx=4, pady=4)
-            return txt
+    def _make_box(self, grid, row, col, title):
+        lf = ttk.LabelFrame(grid, text=title)
+        lf.grid(row=row, column=col, sticky="nsew", padx=4, pady=4)
+        txt = tk.Text(lf, height=8, wrap="none")
+        txt.pack(fill="both", expand=True, padx=4, pady=4)
+        return txt
 
-        self.txt_doc_exts = make_box(0, 0, "文档后缀（每行一个，如 .md）")
-        self.txt_markers = make_box(0, 1, "项目标志文件（命中即视为项目根）")
-        self.txt_ex_dirs = make_box(1, 0, "排除目录名（每行一个）")
-        self.txt_ex_files = make_box(1, 1, "排除文件名 / 后缀（每行一个）")
-
-        lf = ttk.LabelFrame(parent, text="自定义规则（glob，每行一个）")
+    def _build_locations(self, parent) -> None:
+        pad = {"padx": 8, "pady": 6}
+        lf = ttk.LabelFrame(parent, text="本地位置")
         lf.pack(fill="x", **pad)
-        r = ttk.Frame(lf)
-        r.pack(fill="x", padx=4, pady=4)
-        ttk.Label(r, text="额外排除:").grid(row=0, column=0, sticky="nw")
-        self.txt_extra_ex = tk.Text(r, height=3, wrap="none")
-        self.txt_extra_ex.grid(row=0, column=1, sticky="ew", padx=4)
-        ttk.Label(r, text="强制包含:").grid(row=1, column=0, sticky="nw")
-        self.txt_extra_in = tk.Text(r, height=3, wrap="none")
-        self.txt_extra_in.grid(row=1, column=1, sticky="ew", padx=4)
-        r.columnconfigure(1, weight=1)
+        self.var_backup_root = tk.StringVar()
+        self.var_import_root = tk.StringVar()
+        for label, var, cmd in (
+            ("备份根目录", self.var_backup_root, self._pick_backup_root),
+            ("导入来源目录", self.var_import_root, self._pick_import_root),
+        ):
+            row = ttk.Frame(lf)
+            row.pack(fill="x", padx=6, pady=6)
+            ttk.Label(row, text=label, width=14).pack(side="left")
+            ttk.Entry(row, textvariable=var).pack(side="left", fill="x", expand=True, padx=4)
+            ttk.Button(row, text="浏览…", command=cmd).pack(side="left")
+        self.lbl_loc_space = ttk.Label(lf, text="当前剩余 / 预算: -")
+        self.lbl_loc_space.pack(anchor="w", padx=10, pady=4)
+        self.lbl_loc_scope = ttk.Label(lf, text="备份源仅允许 ~ 目录下；备份包内使用相对路径。", foreground="#666")
+        self.lbl_loc_scope.pack(anchor="w", padx=10, pady=4)
+        ttk.Button(parent, text="刷新空间", command=self._refresh_dashboard).pack(pady=6)
 
-    def _build_run(self, parent: ttk.Frame) -> None:
-        pad = {"padx": 6, "pady": 4}
+    def _build_reminder(self, parent) -> None:
+        pad = {"padx": 8, "pady": 6}
+        lf = ttk.LabelFrame(parent, text="周四晚提醒")
+        lf.pack(fill="x", **pad)
+        self.var_remind_enabled = tk.BooleanVar(value=True)
+        ttk.Checkbutton(lf, text="启用提醒", variable=self.var_remind_enabled).pack(anchor="w", padx=8, pady=4)
+        row = ttk.Frame(lf)
+        row.pack(fill="x", padx=8, pady=4)
+        ttk.Label(row, text="星期（4=周四）:").pack(side="left")
+        self.var_weekday = tk.IntVar(value=4)
+        ttk.Spinbox(row, from_=0, to=6, textvariable=self.var_weekday, width=5).pack(side="left", padx=6)
+        ttk.Label(row, text="时间:").pack(side="left")
+        self.var_remind_time = tk.StringVar(value="23:00")
+        ttk.Entry(row, textvariable=self.var_remind_time, width=10).pack(side="left", padx=6)
+        ttk.Label(lf, text="到点只启动程序并提示，不自动开始备份。", foreground="#666").pack(anchor="w", padx=8, pady=4)
+        ttk.Button(parent, text="生成调度脚本（不安装）", command=self._generate_scheduler).pack(pady=6)
+
+    def _build_run(self, parent) -> None:
+        pad = {"padx": 8, "pady": 6}
         bar = ttk.Frame(parent)
         bar.pack(fill="x", **pad)
-        self.btn_scan = ttk.Button(bar, text="扫描预览", command=self._do_scan)
+        self.btn_scan = ttk.Button(bar, text="实时预扫描", command=self._do_scan)
         self.btn_scan.pack(side="left")
-        self.btn_pack = ttk.Button(bar, text="一键打包", command=self._do_pack)
+        self.btn_pack = ttk.Button(bar, text="开始备份", command=self._do_pack)
         self.btn_pack.pack(side="left", padx=6)
-        self.btn_open = ttk.Button(bar, text="打开输出目录", command=self._open_output)
-        self.btn_open.pack(side="left")
-
         self.progress = ttk.Progressbar(parent, mode="determinate", maximum=100)
         self.progress.pack(fill="x", **pad)
-
-        self.lbl_summary = ttk.Label(parent, text="尚未扫描。", foreground="#333")
-        self.lbl_summary.pack(fill="x", padx=6)
-
+        self.lbl_run_summary = ttk.Label(parent, text="尚未扫描。")
+        self.lbl_run_summary.pack(fill="x", padx=8)
         lf = ttk.LabelFrame(parent, text="日志")
         lf.pack(fill="both", expand=True, **pad)
         self.txt_log = tk.Text(lf, height=18, wrap="word", state="disabled")
@@ -211,209 +257,519 @@ class BackuperApp(tk.Tk):
         sb.pack(side="right", fill="y", pady=4)
         self.txt_log.configure(yscrollcommand=sb.set)
 
+    def _build_packages(self, parent) -> None:
+        pad = {"padx": 8, "pady": 6}
+        lf = ttk.LabelFrame(parent, text="备份包列表")
+        lf.pack(fill="both", expand=True, **pad)
+        self.lst_packages = tk.Listbox(lf)
+        self.lst_packages.pack(side="left", fill="y", padx=6, pady=6)
+        self.txt_package_detail = tk.Text(lf, wrap="word", state="disabled")
+        self.txt_package_detail.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        self.lst_packages.bind("<<ListboxSelect>>", lambda _e: _placeholder())
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", **pad)
+        ttk.Button(bar, text="刷新", command=self._refresh_packages).pack(side="left")
+        ttk.Button(bar, text="打开所在目录", command=self._open_output).pack(side="left", padx=6)
+        ttk.Label(parent, text="上传百度网盘请手动完成；软件不上传、不下载。", foreground="#666").pack()
+
+    def _build_restore(self, parent) -> None:
+        pad = {"padx": 8, "pady": 6}
+        lf = ttk.LabelFrame(parent, text="本地导入备份包")
+        lf.pack(fill="x", **pad)
+        self.var_package = tk.StringVar()
+        self.var_target = tk.StringVar()
+        self.var_conflict = tk.StringVar(value="backup")
+        for label, var, cmd in (
+            ("备份包", self.var_package, self._pick_package),
+            ("目标目录", self.var_target, self._pick_target),
+        ):
+            row = ttk.Frame(lf)
+            row.pack(fill="x", padx=6, pady=6)
+            ttk.Label(row, text=label, width=12).pack(side="left")
+            ttk.Entry(row, textvariable=var).pack(side="left", fill="x", expand=True, padx=4)
+            ttk.Button(row, text="选择…", command=cmd).pack(side="left")
+        row = ttk.Frame(lf)
+        row.pack(fill="x", padx=6, pady=6)
+        ttk.Label(row, text="冲突策略:").pack(side="left")
+        ttk.Combobox(
+            row,
+            textvariable=self.var_conflict,
+            values=["backup", "skip", "overwrite", "rename"],
+            state="readonly",
+            width=14,
+        ).pack(side="left", padx=6)
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", **pad)
+        ttk.Button(bar, text="预检与计划", command=self._do_restore_precheck).pack(side="left")
+        ttk.Button(bar, text="执行恢复", command=self._do_restore).pack(side="left", padx=6)
+        self.txt_restore = tk.Text(parent, height=16, wrap="word", state="disabled")
+        self.txt_restore.pack(fill="both", expand=True, **pad)
+        ttk.Label(parent, text=SELF_INSTALL_HINT, foreground="#666", wraplength=760).pack()
+
+    def _build_software(self, parent) -> None:
+        pad = {"padx": 8, "pady": 6}
+        ttk.Label(parent, text="软件版本与安装包索引仅供人工参考；程序不执行第三方软件安装。", foreground="#666").pack(anchor="w", **pad)
+        self.txt_software = tk.Text(parent, wrap="word", state="disabled")
+        self.txt_software.pack(fill="both", expand=True, **pad)
+        self._set_text(self.txt_software, SELF_INSTALL_HINT)
+
+    def _build_logs(self, parent) -> None:
+        pad = {"padx": 8, "pady": 6}
+        bar = ttk.Frame(parent)
+        bar.pack(fill="x", **pad)
+        ttk.Button(bar, text="刷新", command=self._refresh_logs).pack(side="left")
+        ttk.Button(bar, text="导出报告", command=self._export_report).pack(side="left", padx=6)
+        self.txt_audit = tk.Text(parent, wrap="word", state="disabled")
+        self.txt_audit.pack(fill="both", expand=True, **pad)
+
     # ------------------------------------------------------------------
-    # 配置 <-> UI
-    # ------------------------------------------------------------------
+    def _set_text(self, widget: tk.Text, value: str) -> None:
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.insert("1.0", value)
+        widget.configure(state="disabled")
+
     def _load_into_ui(self) -> None:
-        c = self.cfg
-        self.txt_roots.delete("1.0", "end")
-        self.txt_roots.insert("1.0", _join_lines(c.scan_roots))
-        self.var_output.set(c.output_dir)
-        self.var_format.set(c.archive_format)
-        self.var_level.set(c.compression_level)
-        self.var_maxsize.set(c.max_file_size_mb)
-        self.var_prefix.set(c.archive_prefix)
-        self.var_inc_docs.set(c.include_docs)
-        self.var_inc_projects.set(c.include_projects)
-        self.var_inc_loose.set(c.include_loose_docs)
-        self.var_manifest.set(c.write_manifest)
-        self.var_restore.set(c.write_restore_script)
-        self.var_follow.set(c.follow_symlinks)
-        self.var_abs_layout.set(c.keep_absolute_layout)
+        cfg = self.cfg
+        self.var_backup_root.set(cfg.backup_root)
+        self.var_import_root.set(cfg.import_root)
+        self.var_remind_enabled.set(cfg.reminder.enabled)
+        self.var_weekday.set(cfg.reminder.weekday)
+        self.var_remind_time.set(cfg.reminder.time)
+        self.lst_schemes.delete(0, "end")
+        for scheme in cfg.schemes:
+            self.lst_schemes.insert("end", scheme.name)
+        if cfg.schemes:
+            self.lst_schemes.selection_set(0)
+            self._load_scheme_into_ui()
+        self._load_rules_into_ui()
+        self._refresh_dashboard()
+        self._refresh_packages()
+        self._refresh_logs()
 
-        self.txt_doc_exts.delete("1.0", "end")
-        self.txt_doc_exts.insert("1.0", _join_lines(c.doc_exts))
-        self.txt_markers.delete("1.0", "end")
-        self.txt_markers.insert("1.0", _join_lines(c.project_markers))
+    def _load_scheme_into_ui(self) -> None:
+        scheme = self.cfg.active_scheme()
+        lines = []
+        for src in scheme.source_dirs:
+            lines.append(f"{src.path}|{src.kind.value}")
+        self.txt_source_dirs.delete("1.0", "end")
+        self.txt_source_dirs.insert("1.0", _join_lines(lines))
+        self.var_include_version.set(scheme.include_version)
+        self.var_include_env.set(scheme.include_env_summary)
+        self.var_prefix.set(scheme.archive_prefix)
+        self._load_rules_into_ui()
+
+    def _load_rules_into_ui(self) -> None:
+        scheme = self.cfg.active_scheme()
         self.txt_ex_dirs.delete("1.0", "end")
-        self.txt_ex_dirs.insert("1.0", _join_lines(c.exclude_dirs))
+        self.txt_ex_dirs.insert("1.0", _join_lines(scheme.exclude_dirs))
         self.txt_ex_files.delete("1.0", "end")
-        self.txt_ex_files.insert("1.0", _join_lines(c.exclude_files + c.exclude_exts))
-        self.txt_extra_ex.delete("1.0", "end")
-        self.txt_extra_ex.insert("1.0", _join_lines(c.extra_excludes))
-        self.txt_extra_in.delete("1.0", "end")
-        self.txt_extra_in.insert("1.0", _join_lines(c.extra_includes))
+        self.txt_ex_files.insert("1.0", _join_lines(scheme.exclude_files))
+        self.txt_ex_exts.delete("1.0", "end")
+        self.txt_ex_exts.insert("1.0", _join_lines(scheme.exclude_exts))
+        self.txt_ex_glob.delete("1.0", "end")
+        self.txt_ex_glob.insert("1.0", _join_lines(scheme.extra_excludes))
+        self.txt_in_glob.delete("1.0", "end")
+        self.txt_in_glob.insert("1.0", _join_lines(scheme.extra_includes))
 
-    def _collect_from_ui(self) -> Config:
-        c = self.cfg
-        c.scan_roots = _split_lines(self.txt_roots.get("1.0", "end"))
-        c.output_dir = self.var_output.get().strip() or "~/opi-backups"
-        c.archive_format = self.var_format.get()
-        c.compression_level = int(self.var_level.get())
-        c.max_file_size_mb = int(self.var_maxsize.get())
-        c.archive_prefix = self.var_prefix.get().strip() or "opi-backup"
-        c.include_docs = bool(self.var_inc_docs.get())
-        c.include_projects = bool(self.var_inc_projects.get())
-        c.include_loose_docs = bool(self.var_inc_loose.get())
-        c.write_manifest = bool(self.var_manifest.get())
-        c.write_restore_script = bool(self.var_restore.get())
-        c.follow_symlinks = bool(self.var_follow.get())
-        c.keep_absolute_layout = bool(self.var_abs_layout.get())
-
-        c.doc_exts = _split_lines(self.txt_doc_exts.get("1.0", "end"))
-        c.project_markers = _split_lines(self.txt_markers.get("1.0", "end"))
-        c.exclude_dirs = _split_lines(self.txt_ex_dirs.get("1.0", "end"))
-        files_and_exts = _split_lines(self.txt_ex_files.get("1.0", "end"))
-        c.exclude_files = [x for x in files_and_exts if not x.startswith(".")]
-        c.exclude_exts = [x for x in files_and_exts if x.startswith(".")]
-        c.extra_excludes = _split_lines(self.txt_extra_ex.get("1.0", "end"))
-        c.extra_includes = _split_lines(self.txt_extra_in.get("1.0", "end"))
-        return c
+    def _selected_scheme(self):
+        selection = self.lst_schemes.curselection()
+        if not selection:
+            return self.cfg.active_scheme()
+        name = self.lst_schemes.get(selection[0])
+        for scheme in self.cfg.schemes:
+            if scheme.name == name:
+                return scheme
+        return self.cfg.active_scheme()
 
     # ------------------------------------------------------------------
-    # 动作
-    # ------------------------------------------------------------------
-    def _add_root(self) -> None:
-        d = filedialog.askdirectory(title="选择扫描根目录")
-        if d:
-            self._append_root(d)
+    def _apply_scheme(self) -> None:
+        scheme = self._selected_scheme()
+        sources = []
+        for line in _split_lines(self.txt_source_dirs.get("1.0", "end")):
+            if "|" not in line:
+                continue
+            path, kind = line.split("|", 1)
+            try:
+                dtype = DirType(kind.strip().lower())
+            except ValueError:
+                dtype = DirType.PROJECT_SOURCE
+            sources.append({"path": path.strip(), "kind": dtype.value})
+        scheme.source_dirs = [SourceDir.from_dict(d) for d in sources]
+        scheme.include_version = bool(self.var_include_version.get())
+        scheme.include_env_summary = bool(self.var_include_env.get())
+        scheme.archive_prefix = self.var_prefix.get().strip() or "opi-backup"
+        self.cfg.active_scheme = scheme.name
+        self._log(f"已应用方案修改: {scheme.name}")
 
-    def _append_root(self, path: str) -> None:
-        cur = self.txt_roots.get("1.0", "end").strip()
-        if path in _split_lines(cur):
+    def _apply_rules(self) -> None:
+        scheme = self._selected_scheme()
+        scheme.exclude_dirs = _split_lines(self.txt_ex_dirs.get("1.0", "end"))
+        scheme.exclude_files = _split_lines(self.txt_ex_files.get("1.0", "end"))
+        scheme.exclude_exts = _split_lines(self.txt_ex_exts.get("1.0", "end"))
+        scheme.extra_excludes = _split_lines(self.txt_ex_glob.get("1.0", "end"))
+        scheme.extra_includes = _split_lines(self.txt_in_glob.get("1.0", "end"))
+        self._log(f"已应用排除规则: {scheme.name}")
+
+    def _add_scheme(self) -> None:
+        name = simpledialog.askstring("新增方案", "方案名称:")
+        if not name:
             return
-        if cur:
-            self.txt_roots.insert("end", "\n" + path)
-        else:
-            self.txt_roots.insert("1.0", path)
+        from .models import Scheme
 
-    def _pick_output(self) -> None:
-        d = filedialog.askdirectory(title="选择输出目录")
-        if d:
-            self.var_output.set(d)
+        scheme = Scheme(name=name)
+        self.cfg.schemes.append(scheme)
+        self.cfg.active_scheme = name
+        self.lst_schemes.insert("end", name)
+        self.lst_schemes.selection_clear(0, "end")
+        self.lst_schemes.selection_set("end")
+        self._load_scheme_into_ui()
+
+    def _copy_scheme(self) -> None:
+        import copy
+
+        scheme = copy.deepcopy(self._selected_scheme())
+        scheme.name = scheme.name + " 副本"
+        scheme.is_default = False
+        self.cfg.schemes.append(scheme)
+        self.cfg.active_scheme = scheme.name
+        self.lst_schemes.insert("end", scheme.name)
+        self.lst_schemes.selection_clear(0, "end")
+        self.lst_schemes.selection_set("end")
+        self._load_scheme_into_ui()
+
+    def _delete_scheme(self) -> None:
+        if len(self.cfg.schemes) <= 1:
+            messagebox.showinfo("提示", "至少保留一个方案。")
+            return
+        scheme = self._selected_scheme()
+        if not messagebox.askyesno("删除方案", f"确定删除“{scheme.name}”？"):
+            return
+        self.cfg.schemes = [s for s in self.cfg.schemes if s.name != scheme.name]
+        self.cfg.active_scheme = self.cfg.schemes[0].name
+        self.lst_schemes.delete(0, "end")
+        for s in self.cfg.schemes:
+            self.lst_schemes.insert("end", s.name)
+        self.lst_schemes.selection_set(0)
+        self._load_scheme_into_ui()
 
     def _save_config(self) -> None:
-        cfg = self._collect_from_ui()
+        cfg = self.cfg
+        cfg.backup_root = self.var_backup_root.get().strip() or "~/opi-backups"
+        cfg.import_root = self.var_import_root.get().strip() or cfg.backup_root
+        cfg.reminder.enabled = bool(self.var_remind_enabled.get())
+        try:
+            cfg.reminder.weekday = int(self.var_weekday.get())
+        except (ValueError, tk.TclError):
+            cfg.reminder.weekday = 4
+        cfg.reminder.time = self.var_remind_time.get().strip() or "23:00"
         cfg.save(self.config_path)
         self._log(f"配置已保存: {self.config_path}")
 
     def _reset_defaults(self) -> None:
-        if messagebox.askyesno("恢复默认", "确定要恢复所有设置为默认值吗？"):
+        if messagebox.askyesno("恢复默认", "确定恢复所有设置为默认值？"):
             self.cfg = Config()
+            self.config_path.parent.mkdir(parents=True, exist_ok=True)
             self._load_into_ui()
-            self._log("已恢复默认设置（尚未保存）。")
+            self._log("已恢复默认（尚未保存）。")
+
+    def _pick_backup_root(self) -> None:
+        d = filedialog.askdirectory(title="选择备份根目录")
+        if d:
+            self.var_backup_root.set(d)
+
+    def _pick_import_root(self) -> None:
+        d = filedialog.askdirectory(title="选择导入来源目录")
+        if d:
+            self.var_import_root.set(d)
+
+    def _pick_package(self) -> None:
+        f = filedialog.askopenfilename(title="选择备份包", initialdir=self.cfg.expanded_import_root())
+        if f:
+            self.var_package.set(f)
+
+    def _pick_target(self) -> None:
+        d = filedialog.askdirectory(title="选择恢复目标目录")
+        if d:
+            self.var_target.set(d)
 
     def _open_output(self) -> None:
-        out = Path(self.var_output.get()).expanduser()
+        out = Path(self.var_backup_root.get()).expanduser()
         out.mkdir(parents=True, exist_ok=True)
         try:
-            import subprocess
-            import sys
-
             if sys.platform.startswith("win"):
-                import os
-
                 os.startfile(str(out))  # type: ignore[attr-defined]
             elif sys.platform == "darwin":
                 subprocess.Popen(["open", str(out)])
             else:
                 subprocess.Popen(["xdg-open", str(out)])
-        except Exception as exc:  # noqa: BLE001
+        except OSError as exc:
             messagebox.showerror("打开失败", str(exc))
 
-    # ------------------------------------------------------------------
-    # 后台任务
+    def _generate_scheduler(self) -> None:
+        out = filedialog.askdirectory(title="选择调度脚本输出目录")
+        if not out:
+            return
+        files = generate_files(self.cfg, Path(out))
+        self._log(f"调度脚本已生成（未安装）: {out}，共 {len(files)} 个文件")
+
     # ------------------------------------------------------------------
     def _busy(self, busy: bool) -> None:
         state = "disabled" if busy else "normal"
         self.btn_scan.configure(state=state)
         self.btn_pack.configure(state=state)
 
-    def _do_scan(self) -> None:
-        if self._worker and self._worker.is_alive():
-            return
-        cfg = self._collect_from_ui()
-        self._busy(True)
-        self.progress["value"] = 0
-        self._log("开始扫描…")
-
-        def work():
-            try:
-                scanner = Scanner(cfg, progress=self._log)
-                result = scanner.scan()
-                self._scan_result = result
-                self._log(
-                    f"扫描完成：项目 {len(result.projects)} 个，文件 {result.file_count} 个，"
-                    f"共 {format_bytes(result.total_bytes)}"
-                )
-                self._set_summary(
-                    f"项目 {len(result.projects)} 个 | 文件 {result.file_count} 个 | "
-                    f"{format_bytes(result.total_bytes)} | 跳过目录 {result.skipped_dirs} / "
-                    f"文件 {result.skipped_files}"
-                )
-            except Exception as exc:  # noqa: BLE001
-                self._log(f"扫描出错: {exc}")
-            finally:
-                self.after(0, lambda: self._busy(False))
-
-        self._worker = threading.Thread(target=work, daemon=True)
-        self._worker.start()
-
-    def _do_pack(self) -> None:
-        if self._worker and self._worker.is_alive():
-            return
-        cfg = self._collect_from_ui()
-        cfg.save(self.config_path)
-        self._busy(True)
-        self.progress["value"] = 0
-        self._log("开始打包…")
-
-        def work():
-            try:
-                scanner = Scanner(cfg, progress=self._log)
-                result = scanner.scan()
-                if result.file_count == 0:
-                    self._log("没有可打包的文件。")
-                    return
-                packer = Packer(
-                    cfg,
-                    progress=self._log,
-                    percent=lambda p: self.after(0, lambda: self.progress.configure(value=p)),
-                )
-                pr = packer.pack(result)
-                self._log(f"打包完成: {pr.archive_path}")
-                self._set_summary(
-                    f"完成 | {pr.file_count} 个文件 | 原始 {format_bytes(pr.total_bytes)} | "
-                    f"压缩包 {format_bytes(pr.archive_bytes)} | 用时 {pr.duration_s:.1f}s"
-                )
-            except Exception as exc:  # noqa: BLE001
-                self._log(f"打包出错: {exc}")
-            finally:
-                self.after(0, lambda: self._busy(False))
-
-        self._worker = threading.Thread(target=work, daemon=True)
-        self._worker.start()
-
-    # ------------------------------------------------------------------
-    # 日志
-    # ------------------------------------------------------------------
-    def _log(self, msg: str) -> None:
-        self._log_queue.put(msg)
-
-    def _set_summary(self, text: str) -> None:
-        self.after(0, lambda: self.lbl_summary.configure(text=text))
+    def _log(self, message: str) -> None:
+        self._logs.put(message)
 
     def _drain_log(self) -> None:
         try:
             while True:
-                msg = self._log_queue.get_nowait()
+                message = self._logs.get_nowait()
                 self.txt_log.configure(state="normal")
-                self.txt_log.insert("end", msg + "\n")
+                self.txt_log.insert("end", message + "\n")
                 self.txt_log.see("end")
                 self.txt_log.configure(state="disabled")
         except queue.Empty:
             pass
         self.after(100, self._drain_log)
+
+    def _summary(self, text: str) -> None:
+        self.after(0, lambda: self.lbl_run_summary.configure(text=text))
+
+    def _percent(self, value: float) -> None:
+        self.after(0, lambda: self.progress.configure(value=value))
+
+    def _ask_decision(self, info: str, timeout: int, degraded_ok: bool) -> Optional[str]:
+        event = threading.Event()
+        holder: Dict[str, Optional[str]] = {"result": None}
+
+        def show() -> None:
+            dialog = SpaceDecisionDialog(self, info, timeout, degraded_ok)
+            self.wait_window(dialog)
+            holder["result"] = dialog.result
+            event.set()
+
+        self.after(0, show)
+        event.wait(max(1, timeout) + 5)
+        return holder["result"]
+
+    def _worker_run(self, fn) -> None:
+        if self._worker and self._worker.is_alive():
+            messagebox.showinfo("忙碌", "已有任务正在执行。")
+            return
+        self._busy(True)
+        self.progress.configure(value=0)
+
+        def wrapped():
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001
+                self._log(f"任务出错: {exc}")
+            finally:
+                self.after(0, lambda: self._busy(False))
+
+        self._worker = threading.Thread(target=wrapped, daemon=True)
+        self._worker.start()
+
+    def _do_scan(self) -> None:
+        self._save_config()
+
+        def work() -> None:
+            cfg = self.cfg
+            scheme = cfg.active_scheme()
+            out = cfg.expanded_backup_root()
+            out.mkdir(parents=True, exist_ok=True)
+            monitor = SpaceMonitor(cfg, out, progress=self._log, log=make_audit(cfg).log)
+            scanner = Scanner(cfg, scheme, progress=self._log)
+            result = scanner.scan()
+            snap = monitor.snapshot(result.normal.bytes, result.degraded.bytes, "实时预扫描")
+            self._scan_result = result
+            self._summary(
+                f"正常包 {result.normal.files} 个 / {format_bytes(result.normal.bytes)}；"
+                f"降级包 {result.degraded.files} 个 / {format_bytes(result.degraded.bytes)}；"
+                f"满足正常={snap.normal_ok}"
+            )
+            self.after(
+                0,
+                lambda: self.lbl_estimate.configure(
+                    text=f"实时预计备份大小: {format_bytes(result.normal.bytes)}"
+                ),
+            )
+
+        self._worker_run(work)
+
+    def _do_pack(self) -> None:
+        self._save_config()
+
+        def work() -> None:
+            cfg = self.cfg
+            scheme = cfg.active_scheme()
+            audit = make_audit(cfg)
+            out = cfg.expanded_backup_root()
+            out.mkdir(parents=True, exist_ok=True)
+            monitor = SpaceMonitor(cfg, out, progress=self._log, log=audit.log)
+            scanner = Scanner(cfg, scheme, progress=self._log)
+            result = scanner.scan()
+            snap = monitor.snapshot(result.normal.bytes, result.degraded.bytes, "预扫描完成")
+            package_type = PackageType.NORMAL
+            trigger = Trigger.NORMAL
+            reason = ""
+            if not snap.normal_ok:
+                info = (
+                    f"当前剩余: {format_bytes(snap.free_bytes)}\n"
+                    f"空间预算: {format_bytes(snap.budget_bytes)}\n"
+                    f"正常包预估: {format_bytes(result.normal.bytes)}\n"
+                    f"降级包预估: {format_bytes(result.degraded.bytes)}\n"
+                    f"缺口: {format_bytes(result.normal.bytes - snap.budget_bytes)}"
+                )
+                choice = self._ask_decision(info, cfg.space.decision_timeout_seconds, snap.degraded_ok)
+                audit.log({"event": "space_decision_gui", "choice": choice})
+                if choice in (None, "timeout"):
+                    if snap.degraded_ok:
+                        package_type, trigger, reason = PackageType.DEGRADED, Trigger.TIMEOUT, "超时自动降级"
+                    else:
+                        self._summary("降级包预估也超过预算，不再备份。")
+                        return
+                elif choice == "degrade":
+                    package_type, trigger, reason = PackageType.DEGRADED, Trigger.USER, "用户选择降级"
+                elif choice == "retry":
+                    self._summary("请清理空间后重试。")
+                    return
+                elif choice == "location":
+                    self._summary("请到“本地位置”更换备份根目录后重试。")
+                    return
+                else:
+                    self._summary("已取消本次备份。")
+                    return
+            packer = Packer(
+                cfg,
+                scheme,
+                result,
+                monitor,
+                package_type,
+                trigger,
+                progress=self._log,
+                percent=self._percent,
+                degraded_reason=reason,
+            )
+            report = packer.pack()
+            audit.log(report.to_dict())
+            self._last_report = report
+            self._summary(
+                f"{report.package_type.value} | {report.archive_path} | "
+                f"{format_bytes(report.archive_bytes)}"
+            )
+            self._refresh_dashboard()
+            self._refresh_packages()
+
+        self._worker_run(work)
+
+    def _do_restore_precheck(self) -> None:
+        package = Path(self.var_package.get()).expanduser()
+        target = Path(self.var_target.get()).expanduser()
+        if not package.exists() or not str(target):
+            messagebox.showerror("参数错误", "请选择备份包和目标目录。")
+            return
+
+        def work() -> None:
+            restorer = Restorer(self.cfg, package, target, conflict=self.var_conflict.get(), progress=self._log)
+            pre = restorer.precheck()
+            lines = [
+                f"包类型: {pre['meta'].package_type.value}",
+                f"预检通过: {pre['ok']}",
+                f"冲突数: {pre['conflicts']}",
+                f"校验: {pre['hash_detail']}",
+            ]
+            lines.extend(f"[错误] {e}" for e in pre["errors"])
+            lines.extend(f"[缺失] {n}" for n in pre["notices"])
+            lines.append("\n恢复计划（前 50 项）:")
+            lines.extend(f"  [{a.action}] {a.rel} - {a.detail}" for a in restorer.plan()[:50])
+            self.after(0, lambda: self._set_text(self.txt_restore, "\n".join(lines)))
+
+        self._worker_run(work)
+
+    def _do_restore(self) -> None:
+        package = Path(self.var_package.get()).expanduser()
+        target = Path(self.var_target.get()).expanduser()
+        if not package.exists() or not str(target):
+            messagebox.showerror("参数错误", "请选择备份包和目标目录。")
+            return
+        if not messagebox.askyesno("确认恢复", "将按相对路径恢复到目标目录，确认继续？"):
+            return
+
+        def work() -> None:
+            restorer = Restorer(self.cfg, package, target, conflict=self.var_conflict.get(), progress=self._log)
+            report = restorer.execute()
+            make_audit(self.cfg).log(report.to_dict())
+            lines = [
+                f"成功 {report.restored} | 跳过 {report.skipped} | 覆盖 {report.overwritten} | "
+                f"重命名 {report.renamed} | 失败 {len(report.failed)}",
+                f"回滚: {report.rollback_done}",
+                SELF_INSTALL_HINT,
+            ]
+            lines.extend(f"[失败] {f}" for f in report.failed)
+            self.after(0, lambda: self._set_text(self.txt_restore, "\n".join(lines)))
+
+        self._worker_run(work)
+
+    # ------------------------------------------------------------------
+    def _refresh_dashboard(self) -> None:
+        cfg = self.cfg
+        out = cfg.expanded_backup_root()
+        try:
+            import shutil
+
+            free = shutil.disk_usage(str(out if out.exists() else Path.home())).free
+            budget = int(free * cfg.space.budget_ratio)
+            space_text = f"当前剩余 / 预算: {format_bytes(free)} / {format_bytes(budget)}"
+        except OSError:
+            space_text = "当前剩余 / 预算: 查询失败"
+        self.lbl_root.configure(text=f"备份根目录: {out}")
+        self.lbl_space.configure(text=space_text)
+        self.lbl_loc_space.configure(text=space_text)
+        self.lbl_next_reminder.configure(
+            text=f"下次提醒: 星期 {cfg.reminder.weekday} {cfg.reminder.time}"
+        )
+        if self._last_report is not None:
+            self.lbl_last_backup.configure(
+                text=f"上次备份: {self._last_report.package_type.value} | {self._last_report.archive_path}"
+            )
+        elif cfg.reminder.last_prompt_date:
+            self.lbl_last_backup.configure(text=f"上次提醒: {cfg.reminder.last_prompt_date}")
+
+    def _refresh_packages(self) -> None:
+        self.lst_packages.delete(0, "end")
+        out = self.cfg.expanded_backup_root()
+        if not out.exists():
+            return
+        for path in sorted(out.iterdir()):
+            if path.is_file() and path.suffix in (".zip", ".gz", ".incomplete"):
+                self.lst_packages.insert("end", path.name)
+
+    def _refresh_logs(self) -> None:
+        from .audit import make_audit as _make
+
+        events = _make(self.cfg).read_events(200)
+        self._set_text(self.txt_audit, json.dumps(events, ensure_ascii=False, indent=2))
+
+    def _export_report(self) -> None:
+        target = filedialog.asksaveasfilename(
+            title="导出报告", defaultextension=".json", filetypes=[("JSON", "*.json")]
+        )
+        if not target:
+            return
+        from .audit import make_audit as _make
+
+        _make(self.cfg).export_report({"events": _make(self.cfg).read_events(500)}, Path(target))
+        self._log(f"报告已导出: {target}")
+
+    def _switch_run(self, _mode: str) -> None:
+        self.nb.select(self.tabs["备份执行"])
+
+
+def _placeholder() -> None:
+    return None
 
 
 def run_gui(config_path: Optional[str] = None) -> None:

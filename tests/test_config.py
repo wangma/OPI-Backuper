@@ -1,0 +1,63 @@
+import unittest
+
+from opibackuper.config import CONFIG_VERSION, Config
+from opibackuper.models import DirType
+
+
+V1_CONFIG = {
+    "version": 1,
+    "scan_roots": ["~", "~/Documents"],
+    "output_dir": "~/old-backups",
+    "archive_prefix": "old-prefix",
+    "archive_format": "tar.gz",
+    "compression_level": 9,
+    "max_file_size_mb": 200,
+    "exclude_dirs": [".git", "node_modules"],
+    "exclude_files": ["Thumbs.db"],
+    "exclude_exts": [".o", ".log"],
+    "extra_excludes": ["secret/*"],
+    "extra_includes": ["secret/keep.txt"],
+    "follow_symlinks": True,
+}
+
+
+class TestConfigMigration(unittest.TestCase):
+    def test_v1_auto_migrates(self):
+        cfg = Config.from_dict(V1_CONFIG)
+        self.assertEqual(cfg.version, CONFIG_VERSION)
+        self.assertEqual(cfg.backup_root, "~/old-backups")
+        self.assertEqual(cfg.import_root, "~/old-backups")
+        self.assertEqual(cfg.archive_format, "tar.gz")
+        self.assertEqual(cfg.compression_level, 9)
+        self.assertEqual(cfg.max_file_size_mb, 200)
+        self.assertTrue(cfg.follow_symlinks)
+
+        scheme = cfg.active_scheme()
+        self.assertEqual(scheme.name, "迁移方案 V1")
+        self.assertEqual(scheme.archive_prefix, "old-prefix")
+        self.assertEqual(scheme.exclude_dirs, [".git", "node_modules"])
+        self.assertEqual(scheme.exclude_files, ["Thumbs.db"])
+        self.assertEqual(scheme.exclude_exts, [".o", ".log"])
+        self.assertEqual(scheme.extra_excludes, ["secret/*"])
+        self.assertEqual(scheme.extra_includes, ["secret/keep.txt"])
+        kinds = {d.kind for d in scheme.source_dirs}
+        self.assertIn(DirType.PROJECT_SOURCE, kinds)
+        self.assertIn(DirType.DOC, kinds)
+
+    def test_v2_roundtrip(self):
+        cfg = Config()
+        data = cfg.to_dict()
+        restored = Config.from_dict(data)
+        self.assertEqual(restored.version, CONFIG_VERSION)
+        self.assertEqual(len(restored.schemes), len(cfg.schemes))
+        self.assertEqual(restored.space.budget_ratio, 0.5)
+        self.assertEqual(restored.reminder.time, "23:00")
+
+    def test_invalid_values_fallback(self):
+        cfg = Config.from_dict({"version": 2, "archive_format": "rar", "space": {"budget_ratio": "bad"}})
+        self.assertEqual(cfg.archive_format, "zip")
+        self.assertEqual(cfg.space.budget_ratio, 0.5)
+
+
+if __name__ == "__main__":
+    unittest.main()

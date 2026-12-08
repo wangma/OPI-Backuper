@@ -1,334 +1,343 @@
-"""配置模型与默认规则。
-
-配置以 JSON 保存，便于人工编辑与版本管理。所有路径均支持 ``~`` 展开。
-"""
+"""V2 配置：本地位置、备份方案、提醒、空间约束与 V1 自动迁移。"""
 
 from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, field
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-CONFIG_VERSION = 1
+from .models import DirType, Scheme, SourceDir
 
-# ---------------------------------------------------------------------------
-# 默认排除规则
-# ---------------------------------------------------------------------------
+CONFIG_VERSION = 2
 
-# 目录名精确匹配（不区分大小写）
 DEFAULT_EXCLUDE_DIRS: List[str] = [
-    # 版本控制内部数据（体积大且可重新拉取）
-    ".git",
-    ".svn",
-    ".hg",
-    # Python
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".tox",
-    ".nox",
-    ".venv",
-    "venv",
-    "env",
-    ".eggs",
-    "site-packages",
-    "node_modules",
-    ".ipynb_checkpoints",
-    # 编译 / 构建产物
-    "build",
-    "dist",
-    "target",
-    "cmake-build-debug",
-    "cmake-build-release",
-    "CMakeFiles",
-    "devel",
-    "install",
-    "log",
-    "logs",
-    ".cache",
-    ".ccache",
-    ".gradle",
-    ".idea",
-    ".vscode",
-    ".vs",
-    # 系统 / 桌面缓存
-    ".local",
-    ".config",
-    ".npm",
-    ".cargo",
-    ".rustup",
-    ".conda",
-    ".Trash",
-    ".Trash-1000",
-    "snap",
-    "lost+found",
-    "proc",
-    "sys",
-    "dev",
-    "run",
-    "tmp",
-    "var",
-    "usr",
-    "lib",
-    "lib64",
-    "boot",
-    "etc",
-    "opt",
-    "srv",
-    "media",
-    "mnt",
-    "sbin",
-    "bin",
+    ".git", ".svn", ".hg", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".tox", ".nox", ".venv", "venv", "env", ".eggs", "site-packages", "node_modules",
+    ".ipynb_checkpoints", "build", "dist", "target", "cmake-build-debug",
+    "cmake-build-release", "CMakeFiles", "devel", "install", "log", "logs", ".cache",
+    ".ccache", ".gradle", ".idea", ".vscode", ".vs", ".local", ".config", ".npm",
+    ".cargo", ".rustup", ".conda", ".Trash", ".Trash-1000", "snap", "lost+found",
+    "proc", "sys", "dev", "run", "tmp", "var", "usr", "lib", "lib64", "boot",
+    "etc", "opt", "srv", "media", "mnt", "sbin", "bin",
 ]
 
-# 文件名 / 后缀精确匹配（不区分大小写）
 DEFAULT_EXCLUDE_FILES: List[str] = [
-    ".DS_Store",
-    "Thumbs.db",
-    "desktop.ini",
-    ".directory",
-    "core",
-    "core.*",
+    ".DS_Store", "Thumbs.db", "desktop.ini", ".directory", "core", "core.*",
 ]
 
-# 后缀匹配（不区分大小写）
 DEFAULT_EXCLUDE_EXTS: List[str] = [
-    # 编译中间产物
-    ".o",
-    ".obj",
-    ".a",
-    ".lib",
-    ".so",
-    ".so.*",
-    ".dylib",
-    ".dll",
-    ".pdb",
-    ".ilk",
-    ".exp",
-    ".pyc",
-    ".pyo",
-    ".class",
-    ".jar",
-    ".wasm",
-    # 日志 / 临时
-    ".log",
-    ".tmp",
-    ".temp",
-    ".swp",
-    ".swo",
-    ".bak",
-    ".orig",
-    ".rej",
-    # 大体积二进制 / 镜像
-    ".iso",
-    ".img",
-    ".bin",
-    ".raw",
-    ".vmdk",
-    ".qcow2",
-    ".dmg",
-    ".exe",
-    ".msi",
-    ".deb",
-    ".rpm",
-    ".apk",
-    ".AppImage",
-    # 媒体（默认不备份，可在界面中开启）
-    ".mp4",
-    ".mkv",
-    ".avi",
-    ".mov",
-    ".flv",
-    ".wav",
-    ".mp3",
-    ".flac",
-    # 压缩包（避免重复打包）
-    ".zip",
-    ".tar",
-    ".tar.gz",
-    ".tgz",
-    ".7z",
-    ".rar",
-    ".gz",
-    ".xz",
-    ".bz2",
+    ".o", ".obj", ".a", ".lib", ".so", ".dylib", ".dll", ".pdb", ".ilk", ".exp",
+    ".pyc", ".pyo", ".class", ".jar", ".wasm", ".log", ".tmp", ".temp", ".swp",
+    ".swo", ".bak", ".orig", ".rej", ".iso", ".img", ".bin", ".raw", ".vmdk",
+    ".qcow2", ".dmg", ".exe", ".msi", ".deb", ".rpm", ".apk", ".AppImage",
+    ".mp4", ".mkv", ".avi", ".mov", ".flv", ".wav", ".mp3", ".flac", ".zip",
+    ".tar", ".tar.gz", ".tgz", ".7z", ".rar", ".gz", ".xz", ".bz2",
 ]
 
-# 文档类后缀（用于“文档类别”）
-DEFAULT_DOC_EXTS: List[str] = [
-    ".md",
-    ".markdown",
-    ".rst",
-    ".txt",
-    ".pdf",
-    ".doc",
-    ".docx",
-    ".odt",
-    ".rtf",
-    ".tex",
-    ".org",
-    ".adoc",
-    ".csv",
-    ".xlsx",
-    ".xls",
-    ".pptx",
-    ".ppt",
+DEFAULT_SOURCE_DIRS: List[SourceDir] = [
+    SourceDir("~/project", DirType.PROJECT_SOURCE),
+    SourceDir("~/projects", DirType.PROJECT_SOURCE),
+    SourceDir("~/workspace", DirType.PROJECT_SOURCE),
+    SourceDir("~/src", DirType.PROJECT_SOURCE),
+    SourceDir("~/catkin_ws", DirType.PROJECT_SOURCE),
+    SourceDir("~/ros_ws", DirType.PROJECT_SOURCE),
+    SourceDir("~/Documents", DirType.DOC),
+    SourceDir("~/Desktop", DirType.DOC),
 ]
 
-# 项目标志文件：命中即视为“项目根”
-DEFAULT_PROJECT_MARKERS: List[str] = [
-    ".git",
-    "package.json",
-    "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
-    "requirements.txt",
-    "Pipfile",
-    "poetry.lock",
-    "Cargo.toml",
-    "go.mod",
-    "CMakeLists.txt",
-    "Makefile",
-    "meson.build",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
-    "platformio.ini",
-    "package.xml",  # ROS
-    "colcon.meta",
-    "*.sln",
-    "*.csproj",
-    "*.vcxproj",
-    "*.ino",
-    "*.uproject",
-]
 
-# 默认扫描根目录（Linux 家目录常见位置）
-DEFAULT_SCAN_ROOTS: List[str] = [
-    "~",
-    "~/Desktop",
-    "~/Documents",
-    "~/Downloads",
-    "~/project",
-    "~/projects",
-    "~/workspace",
-    "~/catkin_ws",
-    "~/ros_ws",
-    "~/src",
-]
+def _builtin_schemes() -> List[Scheme]:
+    base = [
+        SourceDir("~/project", DirType.PROJECT_SOURCE),
+        SourceDir("~/projects", DirType.PROJECT_SOURCE),
+        SourceDir("~/workspace", DirType.PROJECT_SOURCE),
+        SourceDir("~/src", DirType.PROJECT_SOURCE),
+        SourceDir("~/catkin_ws", DirType.PROJECT_SOURCE),
+        SourceDir("~/ros_ws", DirType.PROJECT_SOURCE),
+        SourceDir("~/Documents", DirType.DOC),
+        SourceDir("~/Desktop", DirType.DOC),
+    ]
+    return [
+        Scheme(
+            name="项目源码+文档方案",
+            source_dirs=list(base),
+            include_version=True,
+            include_env_summary=False,
+            exclude_dirs=list(DEFAULT_EXCLUDE_DIRS),
+            exclude_files=list(DEFAULT_EXCLUDE_FILES),
+            exclude_exts=list(DEFAULT_EXCLUDE_EXTS),
+            is_default=True,
+        ),
+        Scheme(
+            name="项目完整方案",
+            source_dirs=list(base)
+            + [SourceDir("~/Downloads", DirType.INSTALLER), SourceDir("~/.local", DirType.DEPENDENCY)],
+            include_version=True,
+            include_env_summary=True,
+            exclude_dirs=list(DEFAULT_EXCLUDE_DIRS),
+            exclude_files=list(DEFAULT_EXCLUDE_FILES),
+            exclude_exts=list(DEFAULT_EXCLUDE_EXTS),
+        ),
+        Scheme(
+            name="安装包与版本快照方案",
+            source_dirs=[SourceDir("~/Downloads", DirType.INSTALLER)],
+            include_version=True,
+            include_env_summary=True,
+            exclude_dirs=list(DEFAULT_EXCLUDE_DIRS),
+            exclude_files=list(DEFAULT_EXCLUDE_FILES),
+            exclude_exts=list(DEFAULT_EXCLUDE_EXTS),
+        ),
+    ]
+
+
+@dataclass
+class ReminderConfig:
+    enabled: bool = True
+    weekday: int = 3
+    time: str = "23:00"
+    last_prompt_date: str = ""
+    missed_prompt: bool = False
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "weekday": self.weekday,
+            "time": self.time,
+            "last_prompt_date": self.last_prompt_date,
+            "missed_prompt": self.missed_prompt,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "ReminderConfig":
+        return cls(
+            enabled=bool(data.get("enabled", True)),
+            weekday=int(data.get("weekday", 3)),
+            time=str(data.get("time", "23:00")),
+            last_prompt_date=str(data.get("last_prompt_date", "")),
+            missed_prompt=bool(data.get("missed_prompt", False)),
+        )
+
+
+@dataclass
+class SpaceConfig:
+    budget_ratio: float = 0.5
+    min_free_mb: int = 512
+    decision_timeout_seconds: int = 600
+
+    @property
+    def min_free_bytes(self) -> int:
+        return max(0, int(self.min_free_mb)) * 1024 * 1024
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "budget_ratio": self.budget_ratio,
+            "min_free_mb": self.min_free_mb,
+            "decision_timeout_seconds": self.decision_timeout_seconds,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "SpaceConfig":
+        try:
+            ratio = float(data.get("budget_ratio", 0.5))
+        except (TypeError, ValueError):
+            ratio = 0.5
+        try:
+            minimum = int(data.get("min_free_mb", 512))
+        except (TypeError, ValueError):
+            minimum = 512
+        try:
+            timeout = int(data.get("decision_timeout_seconds", 600))
+        except (TypeError, ValueError):
+            timeout = 600
+        return cls(budget_ratio=ratio, min_free_mb=minimum, decision_timeout_seconds=timeout)
 
 
 @dataclass
 class Config:
-    """备份配置。"""
-
     version: int = CONFIG_VERSION
-
-    # 扫描根目录
-    scan_roots: List[str] = field(default_factory=lambda: list(DEFAULT_SCAN_ROOTS))
-
-    # 输出目录（压缩包存放位置）
-    output_dir: str = "~/opi-backups"
-
-    # 压缩包命名前缀
-    archive_prefix: str = "opi-backup"
-
-    # 压缩格式：zip / tar.gz
+    backup_root: str = "~/opi-backups"
+    import_root: str = "~/opi-backups"
+    schemes: List[Scheme] = field(default_factory=_builtin_schemes)
+    active_scheme: str = "项目源码+文档方案"
     archive_format: str = "zip"
-
-    # 压缩级别 0-9（zip 有效）
     compression_level: int = 6
-
-    # 单文件大小上限（MB），0 表示不限制
-    max_file_size_mb: int = 200
-
-    # 是否包含文档类别
-    include_docs: bool = True
-    # 是否包含项目类别
-    include_projects: bool = True
-    # 是否包含散落的文档文件（不在项目内的 .md 等）
-    include_loose_docs: bool = True
-
-    # 文档后缀
-    doc_exts: List[str] = field(default_factory=lambda: list(DEFAULT_DOC_EXTS))
-
-    # 项目标志文件
-    project_markers: List[str] = field(default_factory=lambda: list(DEFAULT_PROJECT_MARKERS))
-
-    # 排除规则
-    exclude_dirs: List[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_DIRS))
-    exclude_files: List[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_FILES))
-    exclude_exts: List[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_EXTS))
-
-    # 用户自定义额外排除（glob，相对扫描根）
-    extra_excludes: List[str] = field(default_factory=list)
-
-    # 用户自定义额外包含（glob，强制包含，即使命中排除规则）
-    extra_includes: List[str] = field(default_factory=list)
-
-    # 是否跟随符号链接
+    max_file_size_mb: int = 0
     follow_symlinks: bool = False
+    reminder: ReminderConfig = field(default_factory=ReminderConfig)
+    space: SpaceConfig = field(default_factory=SpaceConfig)
+    audit_log: str = ""
 
-    # 是否在压缩包内保留绝对路径结构（False 时按扫描根相对路径）
-    keep_absolute_layout: bool = False
-
-    # 是否生成清单文件 manifest.json
-    write_manifest: bool = True
-
-    # 是否生成还原脚本 restore.sh
-    write_restore_script: bool = True
-
-    # ------------------------------------------------------------------
-    # 序列化
-    # ------------------------------------------------------------------
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return {
+            "version": self.version,
+            "backup_root": self.backup_root,
+            "import_root": self.import_root,
+            "schemes": [s.to_dict() for s in self.schemes],
+            "active_scheme": self.active_scheme,
+            "archive_format": self.archive_format,
+            "compression_level": self.compression_level,
+            "max_file_size_mb": self.max_file_size_mb,
+            "follow_symlinks": self.follow_symlinks,
+            "reminder": self.reminder.to_dict(),
+            "space": self.space.to_dict(),
+            "audit_log": self.audit_log,
+        }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Config":
-        cfg = cls()
-        for key, value in (data or {}).items():
-            if hasattr(cfg, key):
-                setattr(cfg, key, value)
-        return cfg
+        data = dict(data or {})
+        version = data.get("version", 1)
+        try:
+            version = int(version)
+        except (TypeError, ValueError):
+            version = 1
+        if version < CONFIG_VERSION or not data.get("schemes"):
+            return cls._migrate_v1(data)
+        schemes = [Scheme.from_dict(d) for d in data.get("schemes", []) if isinstance(d, dict)]
+        if not schemes:
+            schemes = _builtin_schemes()
+        reminder_data = data.get("reminder", {})
+        space_data = data.get("space", {})
+        try:
+            level = int(data.get("compression_level", 6))
+        except (TypeError, ValueError):
+            level = 6
+        try:
+            max_size = int(data.get("max_file_size_mb", 0))
+        except (TypeError, ValueError):
+            max_size = 0
+        fmt = str(data.get("archive_format", "zip")).lower()
+        if fmt not in ("zip", "tar.gz"):
+            fmt = "zip"
+        return cls(
+            version=CONFIG_VERSION,
+            backup_root=str(data.get("backup_root", "~/opi-backups")),
+            import_root=str(data.get("import_root", "~/opi-backups")),
+            schemes=schemes,
+            active_scheme=str(data.get("active_scheme", schemes[0].name)),
+            archive_format=fmt,
+            compression_level=level,
+            max_file_size_mb=max_size,
+            follow_symlinks=bool(data.get("follow_symlinks", False)),
+            reminder=ReminderConfig.from_dict(reminder_data if isinstance(reminder_data, dict) else {}),
+            space=SpaceConfig.from_dict(space_data if isinstance(space_data, dict) else {}),
+            audit_log=str(data.get("audit_log", "")),
+        )
+
+    @classmethod
+    def _migrate_v1(cls, old: Dict[str, Any]) -> "Config":
+        roots = [str(x) for x in old.get("scan_roots", []) if x]
+        if not roots:
+            roots = ["~"]
+        source_dirs: List[SourceDir] = []
+        seen = set()
+        for root in roots:
+            if root in seen:
+                continue
+            seen.add(root)
+            kind = DirType.DOC if root.rstrip("/").endswith(("Documents", "Desktop")) else DirType.PROJECT_SOURCE
+            source_dirs.append(SourceDir(root, kind))
+        for extra in ("~/Documents", "~/Desktop"):
+            if extra not in seen:
+                source_dirs.append(SourceDir(extra, DirType.DOC))
+                seen.add(extra)
+        scheme = Scheme(
+            name="迁移方案 V1",
+            source_dirs=source_dirs,
+            include_version=True,
+            include_env_summary=False,
+            exclude_dirs=[str(x) for x in old.get("exclude_dirs", [])] or list(DEFAULT_EXCLUDE_DIRS),
+            exclude_files=[str(x) for x in old.get("exclude_files", [])] or list(DEFAULT_EXCLUDE_FILES),
+            exclude_exts=[str(x) for x in old.get("exclude_exts", [])] or list(DEFAULT_EXCLUDE_EXTS),
+            extra_excludes=[str(x) for x in old.get("extra_excludes", [])],
+            extra_includes=[str(x) for x in old.get("extra_includes", [])],
+            archive_prefix=str(old.get("archive_prefix", "opi-backup")),
+            write_restore_notes=True,
+            is_default=True,
+        )
+        fmt = str(old.get("archive_format", "zip")).lower()
+        if fmt not in ("zip", "tar.gz"):
+            fmt = "zip"
+        try:
+            level = int(old.get("compression_level", 6))
+        except (TypeError, ValueError):
+            level = 6
+        try:
+            max_size = int(old.get("max_file_size_mb", 0))
+        except (TypeError, ValueError):
+            max_size = 0
+        output = str(old.get("output_dir", "~/opi-backups"))
+        return cls(
+            version=CONFIG_VERSION,
+            backup_root=output,
+            import_root=output,
+            schemes=[scheme],
+            active_scheme=scheme.name,
+            archive_format=fmt,
+            compression_level=level,
+            max_file_size_mb=max_size,
+            follow_symlinks=bool(old.get("follow_symlinks", False)),
+            reminder=ReminderConfig(),
+            space=SpaceConfig(),
+            audit_log="",
+        )
+
+    def active_scheme(self) -> Scheme:
+        for scheme in self.schemes:
+            if scheme.name == self.active_scheme:
+                return scheme
+        for scheme in self.schemes:
+            if scheme.is_default:
+                return scheme
+        if not self.schemes:
+            self.schemes = _builtin_schemes()
+        return self.schemes[0]
+
+    def expanded_backup_root(self) -> Path:
+        return Path(os.path.expanduser(self.backup_root)).resolve()
+
+    def expanded_import_root(self) -> Path:
+        return Path(os.path.expanduser(self.import_root)).resolve()
+
+    def audit_log_path(self) -> Path:
+        if self.audit_log:
+            return Path(os.path.expanduser(self.audit_log)).resolve()
+        return default_config_path().parent / "audit.jsonl"
 
     def save(self, path: str | os.PathLike[str]) -> None:
         p = Path(os.path.expanduser(str(path)))
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(
-            json.dumps(self.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        fd, tmp_name = tempfile.mkstemp(prefix=p.name + ".", suffix=".tmp", dir=str(p.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(self.to_dict(), fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, str(p))
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     @classmethod
     def load(cls, path: str | os.PathLike[str]) -> "Config":
         p = Path(os.path.expanduser(str(path)))
         if not p.exists():
             return cls()
-        data = json.loads(p.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return cls()
+        if not isinstance(data, dict):
+            return cls()
         return cls.from_dict(data)
-
-    # ------------------------------------------------------------------
-    # 便捷方法
-    # ------------------------------------------------------------------
-    def expanded_scan_roots(self) -> List[Path]:
-        roots: List[Path] = []
-        seen = set()
-        for r in self.scan_roots:
-            p = Path(os.path.expanduser(r)).resolve()
-            if p.exists() and p.is_dir() and str(p) not in seen:
-                seen.add(str(p))
-                roots.append(p)
-        return roots
-
-    def expanded_output_dir(self) -> Path:
-        return Path(os.path.expanduser(self.output_dir)).resolve()
 
 
 def default_config_path() -> Path:
-    """默认配置文件位置：~/.config/opi-backuper/config.json"""
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
     return Path(base) / "opi-backuper" / "config.json"
