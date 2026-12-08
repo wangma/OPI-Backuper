@@ -223,9 +223,14 @@ class Packer:
             errors=errors,
         )
 
+    def _dir_entries(self):
+        return sorted({d.strip("/") for d in self.scan.empty_dirs if d.strip("/")})
+
     def _write_zip(self, target: Path, entries, manifest_text: str) -> None:
         level = max(0, min(9, int(self.cfg.compression_level)))
         with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=level) as zf:
+            for directory in self._dir_entries():
+                zf.writestr(directory + "/", b"")
             for idx, entry in enumerate(entries, 1):
                 zf.write(str(entry.path), entry.rel)
                 if idx % 100 == 0:
@@ -241,6 +246,12 @@ class Packer:
         import io
 
         with tarfile.open(target, "w:gz") as tf:
+            for directory in self._dir_entries():
+                info = tarfile.TarInfo(directory + "/")
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                info.mtime = int(time.time())
+                tf.addfile(info)
             for idx, entry in enumerate(entries, 1):
                 tf.add(str(entry.path), arcname=entry.rel, recursive=False)
                 if idx % 100 == 0:
